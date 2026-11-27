@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 from collections import defaultdict
 from pyrogram import Client, filters, enums
 from pyrogram.types import InputMediaPhoto, InputMediaVideo, InputMediaAudio, InputMediaDocument
@@ -20,6 +21,10 @@ TARGET_CONCURRENCY = 8   # ⚡ pehle 3 — zyada targets ek saath
 MSG_DELAY       = 0.1
 TARGET_DELAY    = 0.0    # ⚡ pehle 0.15 — ab worker agle batch ke liye turant free
 MAX_RETRIES     = 3
+# ⏳ Download-bots video upload karke ~3s BAAD edit karke cover lagate hain. Isliye bina-cover wale
+# video ko itni der (max) rok ke rakhte hain; edit aate hi turant forward. 0 = band.
+# Hosting Variables mein COVER_WAIT=... se badal sakte ho.
+COVER_WAIT      = float(os.environ.get("COVER_WAIT", "10"))
 # ==========================================
 
 logging.basicConfig(level=logging.INFO)
@@ -29,6 +34,7 @@ message_queue  = asyncio.Queue()
 message_buffer = defaultdict(list)
 buffer_tasks   = {}
 buffer_timers  = {}   # ✅ NEW: tracks last message time per chat
+_cover_wait: dict[int, dict[int, float]] = {}   # chat_id -> {msg_id: deadline} (cover ka intezaar)
 _title_cache: dict[int, str] = {}   # ⚡ source chat ka naam — har batch pe get_chat network call nahi
 
 # Dedup tracker
@@ -170,6 +176,19 @@ def _register_userbot_handler(ub: Client, user_id: int):
         except Exception:
             logger.exception(f"Userbot private handler error for user {user_id}")
 
+    @ub.on_edited_message(
+        (filters.channel | (filters.private & filters.incoming)) &
+        (filters.video | filters.document | filters.photo |
+         filters.audio | filters.animation | filters.text |
+         filters.sticker | filters.voice | filters.video_note |
+         filters.poll | filters.location | filters.contact)
+    )
+    async def userbot_edited_content(client, message):
+        try:
+            _handle_edited_message(message.chat.id, message)
+        except Exception:
+            logger.exception(f"Userbot edited-handler error for user {user_id}")
+
     logger.info(f"✅ Userbot handler registered for user_id={user_id}")
 
 
@@ -282,6 +301,15 @@ async def _copy_keep_cover(writer, chat_id, from_chat_id, message_id, src=None, 
     copy_with_cover instead. Every other message (and every failure of the
     cover path) goes through the normal copy_message, exactly as before.
     """
+    # Last chance: video bina cover dikhe to live message ek baar dobara le lo — agar bot ne
+    # edit karke cover laga diya ho (hamare paas purani copy ho sakti hai) to wo mil jayega.
+    if src is not None and COVER_WAIT > 0 and getattr(src, "video", None) and not has_cover(src):
+        try:
+            fresh = await writer.get_messages(from_chat_id, message_id)
+            if fresh is not None and has_cover(fresh):
+                src = fresh
+        except Exception:
+            pass
     if src is not None and has_cover(src):
         try:
             # file_ids only work for the account that fetched the message
@@ -850,31 +878,44 @@ async def process_buffered_messages(source_chat_id, source_client=None):
             # ⚡ Album chal raha ho to ALBUM_WAIT, warna sirf SINGLE_WAIT ruko
             buf = message_buffer.get(source_chat_id)
             need = ALBUM_WAIT if (buf and getattr(buf[-1], "media_group_id", None)) else SINGLE_WAIT
-            if now - buffer_timers.get(source_chat_id, 0) >= need:
-                break
-            # ⚡ Lagataar messages aa rahe hain (bulk / bot stream) — MAX_BUFFER_WAIT ke baad
-            # jo jama hai wo bhej do, pause ka intezaar mat karo
-            if now - started >= MAX_BUFFER_WAIT:
-                forced = True
-                break
+            quiet = now - buffer_timers.get(source_chat_id, 0) >= need
+            capped = now - started >= MAX_BUFFER_WAIT
+            if quiet or capped:
+                # Sabse pehla message cover ka intezaar kar raha ho to ruko (order na bigde);
+                # deadline (COVER_WAIT) pe apne-aap chhoot jaata hai.
+                if not buf or _first_waiting_index(source_chat_id, buf, now) > 0:
+                    forced = capped and not quiet
+                    break
 
         messages = message_buffer.pop(source_chat_id, None)
         buffer_timers.pop(source_chat_id, None)
+
+        back_cover, back_album = [], []
+        if messages:
+            # Jo video abhi bhi cover ka wait kar raha hai (aur uske baad ke messages) agle round ke liye rok lo
+            n_ready = _first_waiting_index(source_chat_id, messages, loop.time())
+            messages, back_cover = messages[:n_ready], messages[n_ready:]
 
         # Cap pe flush hua aur sabse naya message abhi-abhi aaya album ka hissa hai —
         # to us album ko agle round tak rok lo, taaki album beech se na kate.
         if messages and forced:
             gid = getattr(messages[-1], "media_group_id", None)
             if gid:
-                held = [m for m in messages if getattr(m, "media_group_id", None) == gid]
+                back_album = [m for m in messages if getattr(m, "media_group_id", None) == gid]
                 messages = [m for m in messages if getattr(m, "media_group_id", None) != gid]
-                if held:
-                    message_buffer[source_chat_id] = held
-                    buffer_timers[source_chat_id] = loop.time()
-                    restart = True
+
+        back = back_album + back_cover
+        if back:
+            message_buffer[source_chat_id] = back + message_buffer.get(source_chat_id, [])
+            buffer_timers[source_chat_id] = loop.time()
+            restart = True
 
         if not messages:
             return
+        waiting = _cover_wait.get(source_chat_id)
+        if waiting:
+            for m in messages:
+                waiting.pop(m.id, None)
 
         # Deduplicate by message ID
         seen = set()
@@ -1014,6 +1055,34 @@ async def process_buffered_messages(source_chat_id, source_client=None):
             )
 
 
+def _first_waiting_index(cid, messages, now):
+    """Pehle us message ka index jo abhi cover ka intezaar kar raha hai (nahi hai to len)."""
+    waiting = _cover_wait.get(cid)
+    if not waiting:
+        return len(messages)
+    for i, m in enumerate(messages):
+        dl = waiting.get(m.id)
+        if dl is not None:
+            if dl > now:
+                return i
+            waiting.pop(m.id, None)      # intezaar khatam — jaisa hai waisa bhejo
+    return len(messages)
+
+
+def _handle_edited_message(cid: int, message):
+    """Edit aaya: agar ye message abhi forward nahi hua (buffer mein hai) to uski NAYI copy
+    (cover/caption ke saath) rakh lo. Jo pehle hi forward ho chuka, use dobara nahi bhejte."""
+    buf = message_buffer.get(cid)
+    if not buf:
+        return
+    for i, m in enumerate(buf):
+        if m.id == message.id:
+            buf[i] = message
+            if has_cover(message):
+                _cover_wait.get(cid, {}).pop(message.id, None)
+            return
+
+
 def _handle_incoming_message(cid: int, message, source_client):
     """
     ✅ DEBOUNCE HELPER:
@@ -1025,7 +1094,11 @@ def _handle_incoming_message(cid: int, message, source_client):
     """
     message_buffer[cid].append(message)
     # Timer update — last message time record karo
-    buffer_timers[cid] = asyncio.get_event_loop().time()
+    now = asyncio.get_event_loop().time()
+    buffer_timers[cid] = now
+    # Bina cover ka video — cover wala edit aane tak (max COVER_WAIT) rukna hai
+    if COVER_WAIT > 0 and getattr(message, "video", None) and not has_cover(message):
+        _cover_wait.setdefault(cid, {})[message.id] = now + COVER_WAIT
 
     existing_task = buffer_tasks.get(cid)
     if existing_task and not existing_task.done():
@@ -1036,6 +1109,21 @@ def _handle_incoming_message(cid: int, message, source_client):
     buffer_tasks[cid] = asyncio.create_task(
         process_buffered_messages(cid, source_client=source_client)
     )
+
+
+# ================= EDITED MESSAGES (cover wala edit) =================
+@Client.on_edited_message(
+    filters.channel &
+    (filters.video | filters.document | filters.photo |
+     filters.audio | filters.animation | filters.text |
+     filters.sticker | filters.voice | filters.video_note |
+     filters.poll | filters.location | filters.contact)
+)
+async def forward_edited_content(client, message):
+    try:
+        _handle_edited_message(message.chat.id, message)
+    except Exception:
+        logger.exception("Bot edited-handler error")
 
 
 # ================= BOT MESSAGE LISTENER =================
