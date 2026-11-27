@@ -15,6 +15,7 @@ Kept as a separate file (like caption.py in other projects) so helper.py /
 forward.py don't get bloated — file/folder structure elsewhere is untouched.
 """
 
+import html as _html
 import re
 
 # ==================== REGEX PATTERNS ====================
@@ -91,7 +92,7 @@ def apply_remove_words(text: str, words: list) -> str:
         if not w:
             continue
         text = re.sub(r"(?<!\w)" + re.escape(w) + r"(?!\w)", "", text, flags=re.I)
-    return re.sub(r"\s{2,}", " ", text).strip(" ._-")
+    return re.sub(r"[ \t]{2,}", " ", text).strip(" ._-")   # ✅ newlines (\n) ko mat chhedo
 
 
 def apply_replacements(text: str, rules: list) -> str:
@@ -100,8 +101,8 @@ def apply_replacements(text: str, rules: list) -> str:
     for old, new in rules:
         if not old:
             continue
-        text = re.sub(r"(?<!\w)" + re.escape(old) + r"(?!\w)", new, text, flags=re.I)
-    return re.sub(r"\s{2,}", " ", text).strip()
+        text = re.sub(r"(?<!\w)" + re.escape(old) + r"(?!\w)", lambda _m, _n=new: _n, text, flags=re.I)
+    return re.sub(r"[ \t]{2,}", " ", text).strip()   # ✅ newlines (\n) ko mat chhedo
 
 
 # ==================== VARIABLE EXTRACTION ====================
@@ -239,17 +240,92 @@ def render_caption(template: str, variables: dict) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
+# ==================== HTML (FORMATTING-PRESERVING) PIPELINE ====================
+# Caption ab HTML string ke roop mein banta hai (bold, links, hidden-link/preview, custom emoji,
+# blockquote, spoiler, line breaks — sab bache rehte hain). Bhejte waqt ParseMode.HTML use karo.
+
+_TAG_RE   = re.compile(r"(<[^>]*>)")
+_HAS_HTML = re.compile(r"</?[a-zA-Z][^>]*>")
+
+
+def to_html(text: str) -> str:
+    """User ka likha footer / template -> HTML.
+    Agar usme HTML tags hain to waise hi; warna plain text + simple markdown (**bold**, __italic__,
+    ~~strike~~, ||spoiler||, `code`, [text](url)) ko HTML bana do."""
+    if not text:
+        return ""
+    if _HAS_HTML.search(text):
+        return text
+    t = _html.escape(text, quote=False)
+    t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t, flags=re.S)
+    t = re.sub(r"__(.+?)__", r"<i>\1</i>", t, flags=re.S)
+    t = re.sub(r"~~(.+?)~~", r"<s>\1</s>", t, flags=re.S)
+    t = re.sub(r"\|\|(.+?)\|\|", r"<spoiler>\1</spoiler>", t, flags=re.S)
+    t = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", t)
+    t = re.sub(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)", r'<a href="\2">\1</a>', t)
+    return t
+
+
+def message_html(message) -> str:
+    """Message ka caption/text, apni poori formatting ke saath, HTML mein."""
+    src = getattr(message, "caption", None) or getattr(message, "text", None)
+    if not src:
+        return ""
+    h = getattr(src, "html", None)
+    return h if h is not None else _html.escape(str(src), quote=False)
+
+
+_ENTITY_RE = re.compile(r"(&#?\w+;)")
+
+
+def _rules_on_text(seg: str, replace_rules, remove_words) -> str:
+    # HTML entities (&amp; &#x27; ...) ko haath nahi lagate, baaki text pe rules lagte hain
+    pieces = _ENTITY_RE.split(seg)
+    for i in range(0, len(pieces), 2):
+        piece = pieces[i]
+        for w in (remove_words or []):
+            if w:
+                piece = re.sub(r"(?<!\w)" + re.escape(w) + r"(?!\w)", "", piece, flags=re.I)
+        for old, new in (replace_rules or []):
+            if old:
+                piece = re.sub(r"(?<!\w)" + re.escape(old) + r"(?!\w)",
+                               lambda _m, _n=new: _n, piece, flags=re.I)
+        pieces[i] = piece
+    return re.sub(r"[ \t]{2,}", " ", "".join(pieces))
+
+
+def apply_rules_html(html_text: str, replace_rules=None, remove_words=None) -> str:
+    """Replace / remove words sirf text hisse pe (tags ke andar nahi). Link ke href pe sirf
+    replace lagta hai, taaki dikhne wala URL aur asli link match rahein. Line breaks safe."""
+    if not html_text or not (replace_rules or remove_words):
+        return html_text
+    parts = _TAG_RE.split(html_text)
+    for i, part in enumerate(parts):
+        if i % 2 == 0:
+            parts[i] = _rules_on_text(part, replace_rules, remove_words)
+        elif replace_rules and part[:3].lower() == "<a ":
+            parts[i] = re.sub(
+                r'(href=")([^"]*)(")',
+                lambda m: m.group(1) + _rules_on_text(m.group(2), replace_rules, None) + m.group(3),
+                part)
+    return "".join(parts)
+
+
 def build_final_caption(message, caption_template: str = "", endtext: str = "",
                          replace_rules=None, remove_words=None) -> str:
-    """Full pipeline: remove words -> replace words -> extract vars -> template/default -> +endtext."""
+    """Full pipeline: remove/replace words -> template/original -> + footer.
+    ✅ Returns an HTML string (ParseMode.HTML se bhejo) — formatting aur line breaks preserved."""
     variables = extract_variables(message, replace_rules=replace_rules, remove_words=remove_words)
+    body = apply_rules_html(message_html(message), replace_rules, remove_words).strip()
 
     if caption_template:
-        base = render_caption(caption_template, variables)
+        v = {k: _html.escape(str(val), quote=False) for k, val in variables.items()}
+        v["default_caption"] = body
+        base = render_caption(to_html(caption_template), v)
     else:
-        base = variables.get("default_caption", "")
+        base = body
 
-    if endtext:
-        base = f"{base}\n\n{endtext}".strip() if base else endtext
-
+    foot = to_html(endtext)
+    if foot:
+        base = f"{base}\n\n{foot}".strip() if base else foot
     return base

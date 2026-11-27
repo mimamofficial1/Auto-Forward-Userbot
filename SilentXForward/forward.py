@@ -1,5 +1,4 @@
 import asyncio
-import html as _html
 import logging
 from collections import defaultdict
 from pyrogram import Client, filters, enums
@@ -11,13 +10,15 @@ from SilentXForward.cover_copy import has_cover, copy_with_cover, COVER_SUPPORTE
 import config as cfg
 
 # ================= CONFIG =================
-BUFFER_DELAY    = 1.0    # ⚡ Wait 1s after LAST message before forwarding (pehle 3s tha)
-MAX_BUFFER_WAIT = 6.0    # ⚡ Lagataar aate messages ko bhi max itni der se zyada nahi rokna
-BUFFER_POLL     = 0.25   # ⚡ Kitni baar check karein ki ab forward kar sakte hain
-QUEUE_WORKERS   = 3
-TARGET_CONCURRENCY = 3
+SINGLE_WAIT     = 0.3    # ⚡ Normal message ke baad itni der koi naya na aaye to forward
+ALBUM_WAIT      = 0.8    # ⚡ Album ke items aate rehte hain — thoda zyada ruko taaki album poora ho
+BUFFER_DELAY    = ALBUM_WAIT
+MAX_BUFFER_WAIT = 3.0    # ⚡ Lagataar aate messages ko bhi max itni der se zyada nahi rokna
+BUFFER_POLL     = 0.1    # ⚡ Kitni baar check karein ki ab forward kar sakte hain
+QUEUE_WORKERS   = 5      # ⚡ pehle 3
+TARGET_CONCURRENCY = 8   # ⚡ pehle 3 — zyada targets ek saath
 MSG_DELAY       = 0.1
-TARGET_DELAY    = 0.15
+TARGET_DELAY    = 0.0    # ⚡ pehle 0.15 — ab worker agle batch ke liye turant free
 MAX_RETRIES     = 3
 # ==========================================
 
@@ -297,6 +298,7 @@ async def _copy_keep_cover(writer, chat_id, from_chat_id, message_id, src=None, 
     kwargs = dict(chat_id=chat_id, from_chat_id=from_chat_id, message_id=message_id)
     if caption is not None:
         kwargs["caption"] = caption
+        kwargs["parse_mode"] = enums.ParseMode.HTML   # caption HTML hai — formatting + line breaks safe
     return await writer.copy_message(**kwargs)
 
 
@@ -316,9 +318,13 @@ async def forward_single_message(client, message, chat_id, sender_client=None, c
     uid = cs.get("user_id")
     fuid = _file_unique_id(message) if (uid and cs.get("skip_duplicates")) else None
 
-    if fuid and not await database.claim_file(uid, chat_id, fuid):
-        logger.info(f"Duplicate file skipped msg_id={message.id} -> {chat_id} (user {uid})")
-        return False
+    if fuid:
+        pre = cs.get("_claims")
+        claimed = pre[message.id] if (pre is not None and message.id in pre) \
+            else await database.claim_file(uid, chat_id, fuid)
+        if not claimed:
+            logger.info(f"Duplicate file skipped msg_id={message.id} -> {chat_id} (user {uid})")
+            return False
 
     ok = False
     try:
@@ -375,38 +381,24 @@ async def _forward_single_message(client, message, chat_id, sender_client=None, 
                 logger.exception("Caption engine failed, falling back to original caption")
                 final_caption = None
 
-        # ✅ NEW: Plain TEXT message — copy_message text pe caption ignore kar deta hai,
-        # isliye footer/caption template yahan manually send_message se lagate hain.
-        if has_customization and getattr(message, "text", None):
-            try:
-                simple = not (cs.get("caption_template") or cs.get("replace_rules") or cs.get("remove_words"))
-                if simple:
-                    # sirf footer hai — original formatting (bold/links) preserve karo
-                    body = message.text.html
-                else:
-                    body = _html.escape(caption_engine.build_final_caption(
-                        message,
-                        caption_template=cs.get("caption_template", ""),
-                        endtext="",
-                        replace_rules=cs.get("replace_rules"),
-                        remove_words=cs.get("remove_words"),
-                    ))
-                endtext = cs.get("endtext", "")
-                text_out = f"{body}\n\n{endtext}".strip() if (body and endtext) else (body or endtext)
-            except Exception:
-                logger.exception("Text caption build failed, falling back to plain copy")
-                text_out = None
-
-            if text_out:
-                await handle_flood(
-                    writer.send_message,
-                    chat_id=chat_id,
-                    text=text_out,
-                    parse_mode=enums.ParseMode.HTML,
-                    reply_markup=message.reply_markup,
-                )
-                _invalid_target_strikes.pop(chat_id, None)
-                return True
+        # ✅ Plain TEXT message — copy_message text pe caption ignore kar deta hai, isliye
+        # footer / template / replace rules yahan send_message se lagte hain (HTML = formatting safe).
+        if final_caption and getattr(message, "text", None):
+            wpp = getattr(message, "web_page_preview", None)
+            kw = {}
+            if getattr(wpp, "invert_media", False):
+                kw["invert_media"] = True
+            await handle_flood(
+                writer.send_message,
+                chat_id=chat_id,
+                text=final_caption,
+                parse_mode=enums.ParseMode.HTML,
+                disable_web_page_preview=not wpp,
+                reply_markup=message.reply_markup,
+                **kw,
+            )
+            _invalid_target_strikes.pop(chat_id, None)
+            return True
 
         if final_caption:
             await handle_flood(
@@ -524,10 +516,14 @@ async def forward_album(client, album, chat_id, sender_client=None, caption_sett
     dedup = bool(uid and cs.get("skip_duplicates"))
 
     # Duplicate files hatao (har file ka alag claim)
+    async def _yes():
+        return True
+    fuids = [_file_unique_id(m) if dedup else None for m in album]
+    results = await asyncio.gather(*[
+        database.claim_file(uid, chat_id, f) if f else _yes() for f in fuids])
     keep, claims = [], {}
-    for m in album:
-        fuid = _file_unique_id(m) if dedup else None
-        if fuid and not await database.claim_file(uid, chat_id, fuid):
+    for m, fuid, ok_claim in zip(album, fuids, results):
+        if not ok_claim:
             logger.info(f"Duplicate file skipped in album msg_id={m.id} -> {chat_id} (user {uid})")
             continue
         keep.append(m)
@@ -592,13 +588,13 @@ async def forward_album(client, album, chat_id, sender_client=None, caption_sett
             cap = caption if i == 0 else ""
             spoiler = bool(getattr(m, "has_media_spoiler", False))
             if m.photo:
-                media.append(InputMediaPhoto(m.photo.file_id, caption=cap, has_spoiler=spoiler))
+                media.append(InputMediaPhoto(m.photo.file_id, caption=cap, has_spoiler=spoiler, parse_mode=enums.ParseMode.HTML))
             elif m.video:
-                media.append(InputMediaVideo(m.video.file_id, caption=cap, has_spoiler=spoiler))
+                media.append(InputMediaVideo(m.video.file_id, caption=cap, has_spoiler=spoiler, parse_mode=enums.ParseMode.HTML))
             elif m.audio:
-                media.append(InputMediaAudio(m.audio.file_id, caption=cap))
+                media.append(InputMediaAudio(m.audio.file_id, caption=cap, parse_mode=enums.ParseMode.HTML))
             elif m.document:
-                media.append(InputMediaDocument(m.document.file_id, caption=cap))
+                media.append(InputMediaDocument(m.document.file_id, caption=cap, parse_mode=enums.ParseMode.HTML))
             else:
                 raise ValueError("unsupported album item")
 
@@ -631,7 +627,18 @@ async def forward_album(client, album, chat_id, sender_client=None, caption_sett
 async def forward_buffered_messages(client, messages, chat_id, sender_client=None,
                                      msg_delay: float = MSG_DELAY, caption_settings: dict = None):
     success = 0
-    for item in _group_albums(messages):
+    items = _group_albums(messages)
+
+    # ⚡ Duplicate-claims ek saath (parallel) — har message ke liye alag DB round-trip nahi
+    cs = caption_settings or {}
+    if cs.get("user_id") and cs.get("skip_duplicates"):
+        fu = {it[0].id: _file_unique_id(it[0]) for it in items if len(it) == 1}
+        fu = {i: f for i, f in fu.items() if f}
+        if len(fu) > 1:
+            res = await asyncio.gather(*[database.claim_file(cs["user_id"], chat_id, f) for f in fu.values()])
+            caption_settings = dict(cs, _claims=dict(zip(fu.keys(), res)))
+
+    for idx, item in enumerate(items):
         try:
             if len(item) > 1:
                 # ✅ NEW: album ek saath, ek hi group mein jaata hai
@@ -646,13 +653,53 @@ async def forward_buffered_messages(client, messages, chat_id, sender_client=Non
                     success += 1
         except Exception:
             logger.exception(f"Error forwarding buffered msg -> {chat_id}")
-        await asyncio.sleep(msg_delay)
+        if idx < len(items) - 1:
+            await asyncio.sleep(msg_delay)
     return success
 
 
 # ================= QUEUE WORKER =================
-async def process_queue(client):
+_bg_tasks = set()
+_source_locks: dict = {}
+
+
+def _spawn(coro):
+    t = asyncio.create_task(coro)
+    _bg_tasks.add(t)
+    t.add_done_callback(_bg_tasks.discard)
+
+
+def _src_lock(source_id, user_id):
+    key = (source_id, user_id)
+    lock = _source_locks.get(key)
+    if lock is None:
+        if len(_source_locks) > 2000:
+            _source_locks.clear()
+        lock = _source_locks[key] = asyncio.Lock()
+    return lock
+
+
+async def _post_forward(client, user_id, succeeded, msg_count, source_title, source_id, final_failed):
+    """⚡ Count update + log channel messages — background mein, worker ko rokte nahi."""
     from SilentXForward.logger import log_forward_success, log_forward_failed
+    if succeeded and user_id:
+        try:
+            await database.increment_forward_count(user_id, len(succeeded) * msg_count)
+        except Exception:
+            pass
+    for tid in succeeded:
+        try:
+            await log_forward_success(client, source_title, source_id, tid, msg_count)
+        except Exception:
+            pass
+    for tid, err in final_failed:
+        try:
+            await log_forward_failed(client, source_id, tid, msg_count, err)
+        except Exception:
+            pass
+
+
+async def process_queue(client):
 
     sem = asyncio.Semaphore(TARGET_CONCURRENCY)
 
@@ -693,7 +740,9 @@ async def process_queue(client):
                 forward_target(tid, payload, ftype, sender_client, msg_delay, caption_settings)
                 for tid in targets
             ]
-            results = await asyncio.gather(*tasks, return_exceptions=True)
+            # ⚡ Same source ke batches order mein chalen (alag source/user parallel hi chalte hain)
+            async with _src_lock(source_info.get("id", 0), user_id):
+                results = await asyncio.gather(*tasks, return_exceptions=True)
 
             msg_count    = len(payload) if isinstance(payload, list) else 1
             source_id    = source_info.get("id", 0)
@@ -709,32 +758,21 @@ async def process_queue(client):
                 else:
                     succeeded.append(tid)
 
-            if succeeded and user_id:
-                try:
-                    await database.increment_forward_count(user_id, len(succeeded) * msg_count)
-                except Exception:
-                    pass
-
-            for tid in succeeded:
-                try:
-                    await log_forward_success(client, source_title, source_id, tid, msg_count)
-                except Exception:
-                    pass
-
+            final_failed = []
             if failed:
                 failed_tids = [f[0] for f in failed]
                 if retry_count < MAX_RETRIES:
                     await message_queue.put((payload, failed_tids, ftype, retry_count + 1,
                                             sender_client, source_info))
                 else:
-                    for tid, err in failed:
-                        try:
-                            await log_forward_failed(client, source_id, tid, msg_count, err)
-                        except Exception:
-                            pass
+                    final_failed = failed
+
+            _spawn(_post_forward(client, user_id, succeeded, msg_count,
+                                 source_title, source_id, final_failed))
 
             message_queue.task_done()
-            await asyncio.sleep(TARGET_DELAY)
+            if TARGET_DELAY:
+                await asyncio.sleep(TARGET_DELAY)
 
         except asyncio.CancelledError:
             raise
@@ -809,8 +847,10 @@ async def process_buffered_messages(source_chat_id, source_client=None):
         while True:
             await asyncio.sleep(BUFFER_POLL)
             now = loop.time()
-            # ⚡ BUFFER_DELAY tak koi naya message nahi aaya — forward karo
-            if now - buffer_timers.get(source_chat_id, 0) >= BUFFER_DELAY:
+            # ⚡ Album chal raha ho to ALBUM_WAIT, warna sirf SINGLE_WAIT ruko
+            buf = message_buffer.get(source_chat_id)
+            need = ALBUM_WAIT if (buf and getattr(buf[-1], "media_group_id", None)) else SINGLE_WAIT
+            if now - buffer_timers.get(source_chat_id, 0) >= need:
                 break
             # ⚡ Lagataar messages aa rahe hain (bulk / bot stream) — MAX_BUFFER_WAIT ke baad
             # jo jama hai wo bhej do, pause ka intezaar mat karo

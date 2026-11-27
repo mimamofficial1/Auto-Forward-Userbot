@@ -8,7 +8,7 @@ video_timestamp set. Needs Pyrofork >= 2.3.60 (Telegram layer 201+).
 """
 import logging
 
-from pyrogram import raw, types, utils
+from pyrogram import enums, raw, types, utils
 from pyrogram.file_id import FileType
 
 logger = logging.getLogger(__name__)
@@ -57,7 +57,7 @@ async def copy_with_cover(src, chat_id, caption=None, reply_markup=KEEP, protect
             random_id=client.rnd_id(),
             noforwards=True if protect_content else None,
             reply_markup=await reply_markup.write(client) if reply_markup else None,
-            **await utils.parse_text_entities(client, caption, client.parse_mode, None),
+            **await utils.parse_text_entities(client, caption, enums.ParseMode.HTML, None),
         )
     )
     for i in r.updates:
