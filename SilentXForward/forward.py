@@ -25,6 +25,11 @@ MAX_RETRIES     = 3
 # video ko itni der (max) rok ke rakhte hain; edit aate hi turant forward. 0 = band.
 # Hosting Variables mein COVER_WAIT=... se badal sakte ho.
 COVER_WAIT      = float(os.environ.get("COVER_WAIT", "10"))
+# 🎬 EDIT MODE: koi bhi video (blur cover wala bhi) aate hi forward NAHI hota, timer bhi nahi lagta —
+# jaise hi Telegram pe wo video EDIT hota dikhe, turant forward. (1 = ON, 0 = purana timer wala tareeka)
+VIDEO_FORWARD_ON_EDIT = os.environ.get("VIDEO_FORWARD_ON_EDIT", "1") == "1"
+# Edit kabhi na aaye to itne second baad bhi bhej do (jaisa hai waisa). 0 = kabhi nahi (sirf edit pe forward).
+EDIT_FALLBACK   = float(os.environ.get("EDIT_FALLBACK", "0"))
 # ==========================================
 
 logging.basicConfig(level=logging.INFO)
@@ -35,6 +40,7 @@ message_buffer = defaultdict(list)
 buffer_tasks   = {}
 buffer_timers  = {}   # ✅ NEW: tracks last message time per chat
 _cover_wait: dict[int, dict[int, float]] = {}   # chat_id -> {msg_id: deadline} (cover ka intezaar)
+_edit_pending: dict[int, dict[int, object]] = {}   # chat_id -> {msg_id: source_client} (edit ka intezaar)
 _title_cache: dict[int, str] = {}   # ⚡ source chat ka naam — har batch pe get_chat network call nahi
 
 # Dedup tracker
@@ -150,7 +156,7 @@ def _register_userbot_handler(ub: Client, user_id: int):
             # taaki buffer_timers bhi update ho (pehle yeh missing tha — isliye
             # userbot se aane wale bulk/album forwards debounce wait ke bina
             # jaldi cut ho jaate the aur messages skip ho sakte the).
-            _handle_incoming_message(cid, message, source_client=client)
+            _route_incoming(cid, message, source_client=client)
         except Exception:
             logger.exception(f"Userbot handler error for user {user_id}")
 
@@ -172,7 +178,7 @@ def _register_userbot_handler(ub: Client, user_id: int):
                 return
             if _is_duplicate(cid, message.id):
                 return
-            _handle_incoming_message(cid, message, source_client=client)
+            _route_incoming(cid, message, source_client=client)
         except Exception:
             logger.exception(f"Userbot private handler error for user {user_id}")
 
@@ -185,7 +191,7 @@ def _register_userbot_handler(ub: Client, user_id: int):
     )
     async def userbot_edited_content(client, message):
         try:
-            _handle_edited_message(message.chat.id, message)
+            _handle_edited_message(message.chat.id, message, client=client)
         except Exception:
             logger.exception(f"Userbot edited-handler error for user {user_id}")
 
@@ -1069,9 +1075,22 @@ def _first_waiting_index(cid, messages, now):
     return len(messages)
 
 
-def _handle_edited_message(cid: int, message):
-    """Edit aaya: agar ye message abhi forward nahi hua (buffer mein hai) to uski NAYI copy
-    (cover/caption ke saath) rakh lo. Jo pehle hi forward ho chuka, use dobara nahi bhejte."""
+def _handle_edited_message(cid: int, message, client=None):
+    """Edit aaya:
+    1. EDIT MODE: agar ye video edit ka intezaar kar raha tha — ab turant forward (edited copy).
+    2. Warna agar message abhi buffer mein hai to uski NAYI copy (cover/caption ke saath) rakh lo.
+    Jo pehle hi forward ho chuka, use dobara nahi bhejte."""
+    pend = _edit_pending.get(cid)
+    if pend and message.id in pend:
+        src = pend.pop(message.id)
+        if not pend:
+            _edit_pending.pop(cid, None)
+        logger.info(f"🎬 Video edited (cover={'YES' if has_cover(message) else 'NO'}) "
+                    f"-> forwarding now: chat={cid} msg_id={message.id}")
+        # Jis client ne edit dekha, message object usi ka hai — wahi source_client
+        _handle_incoming_message(cid, message, source_client=client or src)
+        return
+
     buf = message_buffer.get(cid)
     if not buf:
         return
@@ -1081,6 +1100,43 @@ def _handle_edited_message(cid: int, message):
             if has_cover(message):
                 _cover_wait.get(cid, {}).pop(message.id, None)
             return
+
+
+# ================= EDIT MODE (video edit hone pe forward) =================
+def _should_hold_for_edit(message) -> bool:
+    """HAR single video (album ka hissa nahi) — chahe blur cover ke saath aaya ho —
+    edit aane tak rok ke rakho. HD cover wala edit aate hi forward hota hai."""
+    return bool(
+        VIDEO_FORWARD_ON_EDIT
+        and getattr(message, "video", None)
+        and not getattr(message, "media_group_id", None)   # album na toote
+    )
+
+
+async def _edit_fallback(cid: int, message, source_client):
+    """EDIT_FALLBACK > 0 ho to: itni der mein edit na aaye to bina cover hi bhej do."""
+    await asyncio.sleep(EDIT_FALLBACK)
+    pend = _edit_pending.get(cid)
+    if pend and message.id in pend:
+        pend.pop(message.id)
+        if not pend:
+            _edit_pending.pop(cid, None)
+        logger.info(f"⏱ No edit in {EDIT_FALLBACK}s -> forwarding without cover: chat={cid} msg_id={message.id}")
+        _handle_incoming_message(cid, message, source_client=source_client)
+
+
+def _route_incoming(cid: int, message, source_client):
+    """Naya message: video ho to edit ka intezaar, baaki sab turant buffer mein."""
+    if _should_hold_for_edit(message):
+        pend = _edit_pending.setdefault(cid, {})
+        pend[message.id] = source_client
+        if len(pend) > 500:                       # memory safe — sabse purana hatao
+            pend.pop(next(iter(pend)))
+        logger.info(f"🎬 Video held until edited: chat={cid} msg_id={message.id}")
+        if EDIT_FALLBACK > 0:
+            _spawn(_edit_fallback(cid, message, source_client))
+        return
+    _handle_incoming_message(cid, message, source_client=source_client)
 
 
 def _handle_incoming_message(cid: int, message, source_client):
@@ -1097,7 +1153,8 @@ def _handle_incoming_message(cid: int, message, source_client):
     now = asyncio.get_event_loop().time()
     buffer_timers[cid] = now
     # Bina cover ka video — cover wala edit aane tak (max COVER_WAIT) rukna hai
-    if COVER_WAIT > 0 and getattr(message, "video", None) and not has_cover(message):
+    if (COVER_WAIT > 0 and not VIDEO_FORWARD_ON_EDIT
+            and getattr(message, "video", None) and not has_cover(message)):
         _cover_wait.setdefault(cid, {})[message.id] = now + COVER_WAIT
 
     existing_task = buffer_tasks.get(cid)
@@ -1121,7 +1178,7 @@ def _handle_incoming_message(cid: int, message, source_client):
 )
 async def forward_edited_content(client, message):
     try:
-        _handle_edited_message(message.chat.id, message)
+        _handle_edited_message(message.chat.id, message, client=client)
     except Exception:
         logger.exception("Bot edited-handler error")
 
@@ -1139,6 +1196,6 @@ async def forward_content(client, message):
         cid = message.chat.id
         if _is_duplicate(cid, message.id):
             return
-        _handle_incoming_message(cid, message, source_client=client)
+        _route_incoming(cid, message, source_client=client)
     except Exception:
         logger.exception("Bot handler error")
