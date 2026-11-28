@@ -483,6 +483,20 @@ async def remove_caption_template(user_id: int):
     await _unset_settings(user_id, ["caption_template"])
 
 
+# ==================== CAPTION FORMAT (title line style) ====================
+CAPTION_STYLES = ("default", "bold", "italic", "underline", "mono", "strike", "spoiler", "plain")
+
+async def get_caption_style(user_id) -> str:
+    doc = await _get_settings(user_id)
+    style = doc.get("caption_style") or "default"
+    return style if style in CAPTION_STYLES else "default"
+
+async def set_caption_style(user_id, style: str):
+    if style not in CAPTION_STYLES:
+        raise ValueError(f"Unknown caption style: {style}")
+    await _update_settings(user_id, {"caption_style": style})
+
+
 # ==================== WORD REPLACE (Old:New rules) ====================
 
 async def add_replacements(user_id: int, rules: list) -> int:
@@ -567,7 +581,7 @@ async def reset_all_settings(user_id: int):
     await user_settings.update_one(
         {"user_id": user_id},
         {
-            "$unset": {"caption_template": "", "endtext": ""},
+            "$unset": {"caption_template": "", "endtext": "", "caption_style": ""},
             "$set": {"filters": [], "replacements": [], "remove_words": [], "blacklist": [],
                       "content_filters": DEFAULT_CONTENT_FILTERS.copy()},
         },

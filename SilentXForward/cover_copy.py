@@ -46,7 +46,8 @@ async def copy_with_cover(src, chat_id, caption=None, reply_markup=KEEP, protect
         media.spoiler = True
 
     if caption is None:
-        caption = src.caption.html if src.caption else ""
+        from SilentXForward.caption import message_html
+        caption = message_html(src) if src.caption else ""
     if reply_markup is KEEP:
         reply_markup = src.reply_markup
 

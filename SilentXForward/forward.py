@@ -392,7 +392,8 @@ async def _forward_single_message(client, message, chat_id, sender_client=None, 
 
         has_customization = bool(
             cs.get("caption_template") or cs.get("endtext") or
-            cs.get("replace_rules") or cs.get("remove_words")
+            cs.get("replace_rules") or cs.get("remove_words") or
+            (cs.get("caption_style") or "default") != "default"
         )
 
         final_caption = None
@@ -404,6 +405,7 @@ async def _forward_single_message(client, message, chat_id, sender_client=None, 
                     endtext=cs.get("endtext", ""),
                     replace_rules=cs.get("replace_rules"),
                     remove_words=cs.get("remove_words"),
+                    caption_style=cs.get("caption_style"),
                 )
             except Exception:
                 logger.exception("Caption engine failed, falling back to original caption")
@@ -597,7 +599,8 @@ async def forward_album(client, album, chat_id, sender_client=None, caption_sett
 
         cap_msg = next((m for m in fresh if m.caption), fresh[0])
         caption = None
-        if cs.get("caption_template") or cs.get("endtext") or cs.get("replace_rules") or cs.get("remove_words"):
+        if (cs.get("caption_template") or cs.get("endtext") or cs.get("replace_rules") or
+                cs.get("remove_words") or (cs.get("caption_style") or "default") != "default"):
             try:
                 caption = caption_engine.build_final_caption(
                     cap_msg,
@@ -605,11 +608,12 @@ async def forward_album(client, album, chat_id, sender_client=None, caption_sett
                     endtext=cs.get("endtext", ""),
                     replace_rules=cs.get("replace_rules"),
                     remove_words=cs.get("remove_words"),
+                    caption_style=cs.get("caption_style"),
                 )
             except Exception:
                 logger.exception("Caption engine failed for album, using original caption")
         if caption is None:
-            caption = cap_msg.caption.html if cap_msg.caption else ""
+            caption = caption_engine.message_html(cap_msg) if cap_msg.caption else ""
 
         media = []
         for i, m in enumerate(fresh):
@@ -755,6 +759,7 @@ async def process_queue(client):
             caption_settings = {
                 "endtext": source_info.get("endtext", "") or "",
                 "caption_template": source_info.get("caption_template", "") or "",
+                "caption_style": source_info.get("caption_style", "default") or "default",
                 "replace_rules": source_info.get("replace_rules") or [],
                 "remove_words": source_info.get("remove_words") or [],
                 "forward_tag": source_info.get("forward_tag", False),
@@ -977,7 +982,7 @@ async def process_buffered_messages(source_chat_id, source_client=None):
                 async def _const(v):
                     return v
                 (user_filters, user_blacklist, content_filters, msg_delay, endtext,
-                 caption_template, replace_rules, remove_words) = await asyncio.gather(
+                 caption_template, replace_rules, remove_words, caption_style) = await asyncio.gather(
                     database.get_filters(key) if key else _const([]),
                     database.get_blacklist(key) if key else _const([]),
                     database.get_content_filters(key) if key else _const(database.DEFAULT_CONTENT_FILTERS),
@@ -986,6 +991,7 @@ async def process_buffered_messages(source_chat_id, source_client=None):
                     database.get_caption_template(key) if key else _const(None),
                     database.get_replacements(key) if key else _const([]),
                     database.get_remove_words(key) if key else _const([]),
+                    database.get_caption_style(key) if key else _const("default"),
                 )
                 if user_filters:
                     filtered_messages = []
@@ -1030,6 +1036,7 @@ async def process_buffered_messages(source_chat_id, source_client=None):
                     "delay": msg_delay,
                     "endtext": endtext or "",
                     "caption_template": caption_template or "",
+                    "caption_style": caption_style or "default",
                     "replace_rules": replace_rules,
                     "remove_words": remove_words,
                     "forward_tag": content_filters.get("forward_tag", False),

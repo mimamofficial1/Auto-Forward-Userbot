@@ -1144,6 +1144,7 @@ async def _main_menu(client, user_id: int):
         [btn("⏸ Pause Forwarding" if fwd_on else "▶️ Resume Forwarding", "menu:toggle")],
         [btn("⏱ Delay", "menu:delay"), btn("🔍 Filters", "menu:filters")],
         [btn("📝 Caption", "menu:caption"), btn("✍️ Footer", "menu:footer")],
+        [btn("🎨 Caption Format", "menu:cstyle")],
         [btn("🔁 Replace Words", "menu:replace"), btn("🧹 Remove Words", "menu:removewords")],
         [btn("🎛 Content Types", "menu:customfilters"), btn("🗂 Routes", "menu:manage")],
         [btn("📈 Statistics", "menu:stats"), btn("📊 Status", "menu:status")],
@@ -1206,7 +1207,33 @@ async def _render_caption(user_id):
     text = screen("📝", "Caption Template", body, subtitle=await _sub(user_id))
     markup = kb(
         [btn("✏️ Set Template", "input:caption_set"), btn("🗑 Remove", "action:caption_rem")],
-        [btn("📚 Variables", "action:caption_vars")],
+        [btn("📚 Variables", "action:caption_vars"), btn("🎨 Caption Format", "menu:cstyle")],
+        nav(),
+    )
+    return text, markup
+
+
+async def _render_cstyle(user_id):
+    cur = await database.get_caption_style(user_id)
+
+    def b(style, label=None):
+        label = label or ui.CAPTION_STYLE_LABELS[style]
+        return btn(f"{'✅ ' if cur == style else ''}{label}", f"cs:{style}")
+
+    text = screen(
+        "✏️", "Caption Formatting",
+        "How the title line (first line) of every forwarded media caption is styled.",
+        quote("<b>Default</b> — the original caption stays exactly as it is "
+              "(same as <code>{default_caption}</code>).\n"
+              "<b>Plain</b> — removes styling from the title line."),
+        "Preview: " + ui.style_preview(cur) + f"\nStyle: <b>{ui.CAPTION_STYLE_LABELS[cur]}</b>",
+        subtitle=await _sub(user_id),
+    )
+    markup = kb(
+        [b("default", "Default (keep original)")],
+        [b("bold"), b("italic"), b("underline")],
+        [b("mono"), b("strike")],
+        [b("spoiler"), b("plain")],
         nav(),
     )
     return text, markup
@@ -1309,7 +1336,7 @@ async def _render_customfilters(user_id):
 
 _MENU_RENDERERS = {
     "delay": _render_delay, "filters": _render_filters, "footer": _render_footer,
-    "caption": _render_caption, "replace": _render_replace, "removewords": _render_removewords,
+    "caption": _render_caption, "cstyle": _render_cstyle, "replace": _render_replace, "removewords": _render_removewords,
     "manage": _render_manage, "stats": _render_stats, "login": _render_login, "admin": _render_admin,
     "customfilters": _render_customfilters,
 }
@@ -1429,6 +1456,19 @@ async def cb_delay_preset(client, callback_query):
     await database.set_delay(user_id, value)
     await callback_query.answer(f"Delay set to {fmt_delay(value)}")
     await edit(callback_query.message, *await _render_delay(user_id))
+
+
+@Client.on_callback_query(filters.regex(r"^cs:(.+)$"))
+async def cb_caption_style(client, callback_query):
+    user_id = callback_query.from_user.id
+    style = callback_query.matches[0].group(1)
+    if style not in ui.CAPTION_STYLE_LABELS:
+        return await callback_query.answer("Unknown style")
+    if await database.get_caption_style(user_id) == style:
+        return await callback_query.answer("Already selected")
+    await database.set_caption_style(user_id, style)
+    await callback_query.answer(f"Caption format: {ui.CAPTION_STYLE_LABELS[style]}")
+    await edit(callback_query.message, *await _render_cstyle(user_id))
 
 
 @Client.on_callback_query(filters.regex(r"^cf:(.+)$"))

@@ -266,13 +266,31 @@ def to_html(text: str) -> str:
     return t
 
 
+# Pyrogram ka Str.html text ke andar ke  &  <  >  ko escape NAHI karta — to caption mein literal
+# "<b>Hi</b>" likha ho to wo asli bold ban jaata. Isliye in teeno ko same-length (1 UTF-16 unit)
+# ke private chars se badal ke unparse karte hain, phir sahi HTML entities bana dete hain.
+_ESC_MAP  = str.maketrans({"&": "\ue000", "<": "\ue001", ">": "\ue002"})
+_UNESC    = (("\ue000", "&amp;"), ("\ue001", "&lt;"), ("\ue002", "&gt;"))
+
+
 def message_html(message) -> str:
-    """Message ka caption/text, apni poori formatting ke saath, HTML mein."""
+    """Message ka caption/text, apni poori formatting ke saath, SAFE HTML mein."""
     src = getattr(message, "caption", None) or getattr(message, "text", None)
     if not src:
         return ""
-    h = getattr(src, "html", None)
-    return h if h is not None else _html.escape(str(src), quote=False)
+    plain = str(src)
+    entities = getattr(src, "entities", None)
+    if not entities:
+        return _html.escape(plain, quote=False)
+    try:
+        from pyrogram.parser.html import HTML as _PgHTML
+        out = _PgHTML.unparse(plain.translate(_ESC_MAP), entities)
+        for ch, rep in _UNESC:
+            out = out.replace(ch, rep)
+        return out
+    except Exception:
+        h = getattr(src, "html", None)
+        return h if h is not None else _html.escape(plain, quote=False)
 
 
 _ENTITY_RE = re.compile(r"(&#?\w+;)")
@@ -311,19 +329,50 @@ def apply_rules_html(html_text: str, replace_rules=None, remove_words=None) -> s
     return "".join(parts)
 
 
+# ── Title line (pehli line) ki styling: Bold / Italic / Underline / Mono / Strike / Spoiler / Plain ──
+CAPTION_STYLES = ("default", "bold", "italic", "underline", "mono", "strike", "spoiler", "plain")
+_STYLE_TAGS = {"bold": "b", "italic": "i", "underline": "u", "mono": "code",
+               "strike": "s", "spoiler": "spoiler"}
+_FMT_TAG_RE = re.compile(
+    r"</?(?:b|strong|i|em|u|ins|s|strike|del|code|pre|spoiler|tg-spoiler)(?:\s[^>]*)?>", re.I)
+
+
+def apply_title_style(html_text: str, style) -> str:
+    """Caption ki pehli (title) line pe style lagao. 'default' / None = bilkul mat chhedo.
+    Title line ki purani styling pehle hat jaati hai (taaki double na ho); 'plain' = sirf hatao."""
+    if not html_text or style in (None, "", "default") or style not in CAPTION_STYLES:
+        return html_text
+    body = html_text.lstrip("\n")
+    lead = html_text[:len(html_text) - len(body)]
+    nl = body.find("\n")
+    first, rest = (body, "") if nl == -1 else (body[:nl], body[nl:])
+    if not first.strip():
+        return html_text
+    first = _FMT_TAG_RE.sub("", first)
+    if style == "plain":
+        return lead + first + rest
+    tag = _STYLE_TAGS[style]
+    return f"{lead}<{tag}>{first}</{tag}>{rest}"
+
+
 def build_final_caption(message, caption_template: str = "", endtext: str = "",
-                         replace_rules=None, remove_words=None) -> str:
-    """Full pipeline: remove/replace words -> template/original -> + footer.
+                         replace_rules=None, remove_words=None, caption_style=None) -> str:
+    """Full pipeline: remove/replace words -> template/original -> title style -> + footer.
     ✅ Returns an HTML string (ParseMode.HTML se bhejo) — formatting aur line breaks preserved."""
     variables = extract_variables(message, replace_rules=replace_rules, remove_words=remove_words)
     body = apply_rules_html(message_html(message), replace_rules, remove_words).strip()
 
     if caption_template:
         v = {k: _html.escape(str(val), quote=False) for k, val in variables.items()}
-        v["default_caption"] = body
+        # {default_caption}: original caption (formatting ke saath). Caption khaali ho to file name.
+        v["default_caption"] = body or _html.escape(str(variables.get("file_name") or ""), quote=False)
         base = render_caption(to_html(caption_template), v)
     else:
         base = body
+
+    # Title style sirf media captions pe (plain text messages ki pehli line ko nahi chhedte)
+    if caption_style and not getattr(message, "text", None):
+        base = apply_title_style(base, caption_style)
 
     foot = to_html(endtext)
     if foot:

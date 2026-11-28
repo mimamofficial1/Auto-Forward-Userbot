@@ -349,6 +349,22 @@ INPUT_PROMPTS = {
     "admin_unban":       "Send the <b>user ID</b> to unban.",
 }
 
+CAPTION_STYLE_LABELS = {
+    "default": "Default", "bold": "Bold", "italic": "Italic", "underline": "Underline",
+    "mono": "Mono", "strike": "Strike", "spoiler": "Spoiler", "plain": "Plain",
+}
+
+_STYLE_PREVIEW_TAG = {"bold": "b", "italic": "i", "underline": "u", "mono": "code",
+                      "strike": "s", "spoiler": "spoiler"}
+
+
+def style_preview(style: str) -> str:
+    """Menu mein dikhane ke liye title line ka namuna."""
+    sample = "Show Name S01E01 - 1080p"
+    tag = _STYLE_PREVIEW_TAG.get(style)
+    return f"<{tag}>{sample}</{tag}>" if tag else sample
+
+
 CF_LABELS = {
     "forward_tag": "Forward Tag",
     "text":        "Text",
