@@ -85,14 +85,117 @@ def human_duration(seconds) -> str:
 
 # ==================== WORD REMOVE / REPLACE ====================
 
+# ✅ FIX: remove-words ab FLEXIBLE match hote hain:
+#   • multi-line words (jaise poora "▬▬▬ + Premium plans + link" block) — newline/space ka fark nahi padta
+#   • "&" caption HTML mein "&amp;" ban jaata hai — dono match hote hain
+#   • link <a href>…</a> ya bold/italic tags ke beech mein ho to bhi match hota hai
+#   • emoji ke variation-selector / zero-width chars ignore hote hain
+#   • "_" ko separator maana jaata hai (Movie_HDTS_x264 mein HDTS hat jaata hai)
+_INVIS      = "\ufe0f\u200b\u200c\u200d\u2060"
+_TAG_PAT    = r"<[^>]*>"
+_INVIS_RE   = re.compile("[" + _INVIS + "]")
+_WS_RE      = re.compile(r"\s+")
+_remove_cache: dict = {}
+
+
+def _word_pattern(word: str, html_mode: bool):
+    key = (word, html_mode)
+    hit = _remove_cache.get(key)
+    if hit is not None:
+        return hit or None
+    w = _INVIS_RE.sub("", _html.unescape(word) if html_mode else word).strip()
+    if not w:
+        _remove_cache[key] = False
+        return None
+    glue = "(?:" + (_TAG_PAT + "|" if html_mode else "") + "[" + _INVIS + "])*"
+    ws   = "(?:\\s|" + (_TAG_PAT + "|" if html_mode else "") + "[" + _INVIS + "])+"
+    parts = []
+    for tok in re.split(r"(\s+)", w):
+        if not tok:
+            continue
+        if tok.isspace():
+            parts.append(ws)
+            continue
+        chars = []
+        for ch in tok:
+            if html_mode and ch == "&":
+                chars.append("(?:&amp;|&)")
+            elif html_mode and ch == "<":
+                chars.append("(?:&lt;|<)")
+            elif html_mode and ch == ">":
+                chars.append("(?:&gt;|>)")
+            else:
+                chars.append(re.escape(ch))
+        parts.append(glue.join(chars))
+    body = "".join(parts)
+    left  = r"(?<![^\W_])" if (w[0].isalnum()) else ""
+    right = r"(?![^\W_])" if (w[-1].isalnum()) else ""
+    pat = re.compile(left + body + right, re.I)
+    _remove_cache[key] = pat
+    return pat
+
+
+_OPEN_TAG_RE = re.compile(r"<(/?)([a-zA-Z][\w-]*)(?:\s[^>]*)?>")
+
+
+def _balance_tags(html_text: str) -> str:
+    """Remove ke baad adhoore/orphan tags ko theek karo, taaki Telegram HTML parse error na de."""
+    out, stack, pos = [], [], 0
+    for m in _OPEN_TAG_RE.finditer(html_text):
+        out.append(html_text[pos:m.start()])
+        pos = m.end()
+        closing, name = m.group(1) == "/", m.group(2).lower()
+        if not closing:
+            stack.append(name)
+            out.append(m.group(0))
+        elif name in stack:
+            while stack and stack[-1] != name:       # beech ke khule tags pehle band karo
+                out.append(f"</{stack.pop()}>")
+            stack.pop()
+            out.append(m.group(0))
+        # else: orphan closing tag — hata do
+    out.append(html_text[pos:])
+    while stack:
+        out.append(f"</{stack.pop()}>")
+    res = "".join(out)
+    # khaali tag-pair (<a href=..></a>, <b></b>) saaf karo
+    prev = None
+    while prev != res:
+        prev = res
+        res = re.sub(r"<([a-zA-Z][\w-]*)(?:\s[^>]*)?>\s*</\1>", "", res)
+    return res
+
+
+def remove_words_html(html_text: str, words: list) -> str:
+    """HTML caption se words/blocks hatao (tags aur &amp; ke saath bhi match hota hai)."""
+    if not html_text or not words:
+        return html_text
+    changed = False
+    # lambe (multi-line) words pehle, taaki chhota word bada block na tod de
+    for w in sorted((x for x in words if x), key=len, reverse=True):
+        pat = _word_pattern(w, True)
+        if pat:
+            new = pat.sub("", html_text)
+            changed = changed or new != html_text
+            html_text = new
+    if changed:
+        html_text = _balance_tags(html_text)
+        html_text = re.sub(r"[ \t]{2,}", " ", html_text)
+        html_text = re.sub(r"[ \t]+\n", "\n", html_text)
+        html_text = re.sub(r"\n{3,}", "\n\n", html_text)
+    return html_text
+
+
 def apply_remove_words(text: str, words: list) -> str:
     if not text or not words:
         return text
-    for w in words:
-        if not w:
-            continue
-        text = re.sub(r"(?<!\w)" + re.escape(w) + r"(?!\w)", "", text, flags=re.I)
-    return re.sub(r"[ \t]{2,}", " ", text).strip(" ._-")   # ✅ newlines (\n) ko mat chhedo
+    for w in sorted((x for x in words if x), key=len, reverse=True):
+        pat = _word_pattern(w, False)
+        if pat:
+            text = pat.sub("", text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    return text.strip(" ._-\n")   # ✅ beech ke newlines (\n) ko mat chhedo
 
 
 def apply_replacements(text: str, rules: list) -> str:
@@ -301,9 +404,6 @@ def _rules_on_text(seg: str, replace_rules, remove_words) -> str:
     pieces = _ENTITY_RE.split(seg)
     for i in range(0, len(pieces), 2):
         piece = pieces[i]
-        for w in (remove_words or []):
-            if w:
-                piece = re.sub(r"(?<!\w)" + re.escape(w) + r"(?!\w)", "", piece, flags=re.I)
         for old, new in (replace_rules or []):
             if old:
                 piece = re.sub(r"(?<!\w)" + re.escape(old) + r"(?!\w)",
@@ -317,6 +417,10 @@ def apply_rules_html(html_text: str, replace_rules=None, remove_words=None) -> s
     replace lagta hai, taaki dikhne wala URL aur asli link match rahein. Line breaks safe."""
     if not html_text or not (replace_rules or remove_words):
         return html_text
+    html_text = remove_words_html(html_text, remove_words or [])
+    if not replace_rules:
+        return html_text
+    remove_words = None
     parts = _TAG_RE.split(html_text)
     for i, part in enumerate(parts):
         if i % 2 == 0:

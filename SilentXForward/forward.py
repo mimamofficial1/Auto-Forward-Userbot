@@ -420,6 +420,11 @@ async def _forward_single_message(client, message, chat_id, sender_client=None, 
                 logger.exception("Caption engine failed, falling back to original caption")
                 final_caption = None
 
+        # ✅ FIX: remove-words ke baad text message poora khaali ho gaya — original text bhejne se
+        # hatane wale words leak ho jaate the. Bhejne ko kuch bacha hi nahi, to skip.
+        if has_customization and final_caption == "" and getattr(message, "text", None):
+            return True
+
         # ✅ Plain TEXT message — copy_message text pe caption ignore kar deta hai, isliye
         # footer / template / replace rules yahan send_message se lagte hain (HTML = formatting safe).
         if final_caption and getattr(message, "text", None):
@@ -439,7 +444,9 @@ async def _forward_single_message(client, message, chat_id, sender_client=None, 
             _invalid_target_strikes.pop(_sk(cs, chat_id), None)
             return True
 
-        if final_caption:
+        # ✅ FIX: remove-words se caption poora khaali ho jaye ("") to bhi wahi (khaali) bhejo —
+        # pehle `if final_caption:` False hota tha aur ORIGINAL caption (words ke saath) chala jaata tha.
+        if final_caption or (has_customization and final_caption == "" and getattr(message, "caption", None)):
             await handle_flood(
                 _copy_keep_cover,
                 writer=writer,
@@ -501,7 +508,7 @@ async def _forward_single_message(client, message, chat_id, sender_client=None, 
                     from_chat_id=message.chat.id,
                     message_id=message.id,
                     src=message,
-                    caption=final_caption or None,
+                    caption=final_caption,
                 )
                 _invalid_target_strikes.pop(_sk(cs, chat_id), None)
                 return True
@@ -539,7 +546,7 @@ async def _forward_single_message(client, message, chat_id, sender_client=None, 
                     from_chat_id=message.chat.id,
                     message_id=message.id,
                     src=message,
-                    caption=final_caption or None,
+                    caption=final_caption,
                 )
                 return True
             except Exception:

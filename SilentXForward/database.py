@@ -268,6 +268,14 @@ async def _get_settings(key) -> dict:
             continue
         if k == "content_filters":
             merged[k] = {**(base.get("content_filters") or {}), **(v or {})}
+        elif k == "remove_words":
+            # ✅ FIX: restart ke baad scope global ho jaata hai, global mein add kiye words ko
+            # purani channel-override list dabaa deti thi. Ab global + channel dono words lagte hain.
+            seen, union = set(), []
+            for w in list(base.get("remove_words") or []) + list(v or []):
+                if w and w.lower() not in seen:
+                    seen.add(w.lower()); union.append(w)
+            merged[k] = union
         else:
             merged[k] = v
     return merged
@@ -532,26 +540,34 @@ async def clear_replacements(user_id: int):
 
 # ==================== WORD REMOVE (caption cleanup) ====================
 
+async def _own_remove_words(key) -> list:
+    """Sirf us scope ki apni list (global ho to global, channel ho to channel override) — merged nahi."""
+    user_id, target_id = _resolve(key)
+    if target_id is None:
+        doc = await user_settings.find_one({"user_id": user_id}) or {}
+    else:
+        doc = await target_settings.find_one({"user_id": user_id, "target_id": target_id}) or {}
+    return list(doc.get("remove_words") or [])
+
 async def add_remove_words(user_id: int, words: list) -> int:
-    doc = await _get_settings(user_id)
-    existing = doc.get("remove_words", [])
-    lower_existing = {w.lower() for w in existing}
+    own = await _own_remove_words(user_id)
+    visible = await get_remove_words(user_id)          # global + channel (duplicate check ke liye)
+    lower_existing = {w.lower() for w in visible}
     added = 0
     for w in words:
         w = w.strip()
         if w and w.lower() not in lower_existing:
-            existing.append(w)
+            own.append(w)
             lower_existing.add(w.lower())
             added += 1
-    await _update_settings(user_id, {"remove_words": existing})
+    await _update_settings(user_id, {"remove_words": own})
     return added
 
 async def remove_remove_words(user_id: int, words: list) -> int:
-    doc = await _get_settings(user_id)
-    existing = doc.get("remove_words", [])
+    own = await _own_remove_words(user_id)
     lower_targets = {w.strip().lower() for w in words if w.strip()}
-    new_list = [w for w in existing if w.lower() not in lower_targets]
-    removed = len(existing) - len(new_list)
+    new_list = [w for w in own if w.lower() not in lower_targets]
+    removed = len(own) - len(new_list)
     await _update_settings(user_id, {"remove_words": new_list})
     return removed
 
