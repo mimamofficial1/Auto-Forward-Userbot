@@ -1,11 +1,14 @@
 import time
 import threading
 import urllib.request
+import os
 import logging
+from datetime import datetime, timezone, timedelta
 from aiohttp import web
 from pyrogram import Client
 from SilentXForward.forward import start_forwarder, stop_forwarder
 from SilentXForward import web_server
+from SilentXForward.logger import send_log
 from config import API_ID, API_HASH, BOT_TOKEN, TG_WORKERS, WEB_SERVER, PORT, APP_URL
 
 logging.basicConfig(level=logging.INFO)
@@ -36,6 +39,27 @@ async def create_server():
     except Exception as e:
         logger.error(f"Failed to start web server: {e}")
 
+
+async def send_restart_message(client):
+    """Bot start hote hi LOG_CHANNEL mein 'Bot Restarted' message bhejo (LOG_CHANNEL na ho to skip)."""
+    tz_name = os.environ.get("TIMEZONE", "Asia/Kolkata")
+    version = os.environ.get("BOT_VERSION", "v2.7.1")
+    build   = os.environ.get("BUILD_STATUS", "Stable")
+    try:
+        from zoneinfo import ZoneInfo
+        now = datetime.now(ZoneInfo(tz_name))
+    except Exception:
+        now, tz_name = datetime.now(timezone(timedelta(hours=5, minutes=30))), "Asia/Kolkata"
+    await send_log(client, "\n".join([
+        "🔄 <b>Bot Restarted!</b>",
+        "",
+        "📅 <b>Date</b> : " + now.strftime("%Y-%m-%d"),
+        "⏰ <b>Time</b> : " + now.strftime("%I:%M:%S %p"),
+        "🌐 <b>Timezone</b> : " + tz_name,
+        "🛠 <b>Build Status</b> : " + version + " [ " + build + " ]",
+    ]))
+
+
 class Bot(Client):
     def __init__(self):
         super().__init__(
@@ -60,6 +84,11 @@ class Bot(Client):
         await start_forwarder(self)
         tasks = getattr(self, "_queue_tasks", [])
         logger.info(f"✅ Auto Forwarding Started — workers: {len(tasks)}")
+
+        try:
+            await send_restart_message(self)
+        except Exception as e:
+            logger.warning(f"Restart message failed: {e}")
 
     async def stop(self, *args, **kwargs):
         logger.info("🛑 Stopping Auto Forwarding...")
