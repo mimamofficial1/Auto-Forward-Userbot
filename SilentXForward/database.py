@@ -99,22 +99,25 @@ async def clear_all_mappings(user_id):
     result = await channel_mappings.delete_many({"user_id": user_id})
     return result.deleted_count
 
-async def remove_invalid_target(target_id: int):
+async def remove_invalid_target(target_id: int, user_id: int = None):
     """
-    Jab CHANNEL_INVALID error aaye — us target_id ko
-    saare users ke mappings se automatically remove karo.
+    Jab CHANNEL_INVALID error lagataar aaye — us target_id ko mappings se automatically remove karo.
+    ✅ user_id diya ho to SIRF usi user ka mapping hatta hai (pehle ek user ki failure se
+    doosre users ke bhi chalte hue mappings delete ho jaate the).
     """
     import logging
     logger = logging.getLogger(__name__)
     try:
-        # Saare mappings se yeh target_id pull karo
-        result = await channel_mappings.update_many(
-            {"target_ids": target_id},
-            {"$pull": {"target_ids": target_id}}
-        )
+        query = {"target_ids": target_id}
+        if user_id is not None:
+            query["user_id"] = user_id
+        result = await channel_mappings.update_many(query, {"$pull": {"target_ids": target_id}})
         # Agar kisi mapping mein ab koi target nahi bachaa toh woh mapping bhi delete karo
-        await channel_mappings.delete_many({"target_ids": {"$size": 0}})
-        logger.warning(f"Auto-removed invalid target {target_id} from {result.modified_count} mapping(s)")
+        empty = {"target_ids": {"$size": 0}}
+        if user_id is not None:
+            empty["user_id"] = user_id
+        await channel_mappings.delete_many(empty)
+        logger.warning(f"Auto-removed invalid target {target_id} (user={user_id}) from {result.modified_count} mapping(s)")
     except Exception as e:
         logger.error(f"Failed to remove invalid target {target_id}: {e}")
 
@@ -459,16 +462,6 @@ async def get_endtext(user_id: int) -> str | None:
 # ── All settings for a user (used in /status) ──
 async def get_all_settings(user_id: int) -> dict:
     return await _get_settings(user_id)
-
-# ── Caption Style ──
-# Styles: "normal", "bold", "italic", "underline", "bold_italic", "mono"
-async def set_caption_style(user_id: int, style: str):
-    await _update_settings(user_id, {"caption_style": style})
-
-async def get_caption_style(user_id: int) -> str:
-    doc = await _get_settings(user_id)
-    return doc.get("caption_style", "normal")  # default = normal
-
 
 # ==================== CUSTOM CAPTION TEMPLATE ====================
 

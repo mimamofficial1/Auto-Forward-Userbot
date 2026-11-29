@@ -1,10 +1,12 @@
 import asyncio
 import logging
 import os
+import time
 from collections import defaultdict
 from pyrogram import Client, filters, enums
 from pyrogram.types import InputMediaPhoto, InputMediaVideo, InputMediaAudio, InputMediaDocument
-from pyrogram.errors import FloodWait, RPCError, ChannelInvalid, ChannelPrivate, ChatAdminRequired, PeerIdInvalid
+from pyrogram.errors import (FloodWait, RPCError, ChannelInvalid, ChannelPrivate, ChatAdminRequired,
+                             PeerIdInvalid, BadRequest, MediaCaptionTooLong, MessageTooLong)
 from SilentXForward import database
 from SilentXForward import caption as caption_engine
 from SilentXForward.cover_copy import has_cover, copy_with_cover, COVER_SUPPORTED
@@ -42,8 +44,15 @@ seen_message_ids: dict[int, set] = defaultdict(set)
 
 # ✅ FIX: ek hi glitch pe mapping delete nahi hogi ab — sirf itni baar
 # LAGATAAR real failure hone ke baad hi target DB se remove hoga.
-_invalid_target_strikes: dict[int, int] = defaultdict(int)
+_invalid_target_strikes: dict = defaultdict(int)   # key = (user_id, target_id)
+_strike_last: dict = {}
 STRIKE_LIMIT = 5
+STRIKE_GAP   = 60   # ek hi batch ke kai messages ek "strike" hi gine jaate hain (sirf 60s mein 1)
+
+
+def _sk(cs, chat_id):
+    """Strike key: alag-alag users ke alag counter (ek user ki failure doosre ko na chhue)."""
+    return ((cs or {}).get("user_id"), chat_id)
 
 # ✅ FIX: (writer_id, chat_id) pairs jinka peer already resolve ho chuka hai —
 # taaki har message pe dobara resolve na karna pade.
@@ -224,8 +233,9 @@ async def handle_flood(func, **kwargs):
         except FloodWait as e:
             logger.warning(f"FloodWait: sleeping {e.value}s")
             await asyncio.sleep(e.value + 1)
-        except (ChannelInvalid, ChannelPrivate, ChatAdminRequired):
-            # ✅ Retry se koi fayda nahi — seedha raise karo
+        except (ChannelInvalid, ChannelPrivate, ChatAdminRequired, BadRequest):
+            # ✅ Retry se koi fayda nahi (permanent error: caption bahut lamba, message nahi mila,
+            # peer invalid...) — seedha raise karo, 7 second ka bekaar backoff nahi
             raise
         except RPCError as e:
             logger.error(f"RPCError: {e}")
@@ -370,11 +380,10 @@ async def forward_single_message(client, message, chat_id, sender_client=None, c
 async def _forward_single_message(client, message, chat_id, sender_client=None, caption_settings: dict = None):
     writer = sender_client if sender_client else client
     final_caption = None  # ✅ fallback paths bhi footer/caption use kar sakein
+    cs = caption_settings or {}
     try:
         # ✅ FIX: forward karne se pehle peer resolve karo
         await _ensure_peer_resolved(writer, chat_id)
-
-        cs = caption_settings or {}
 
         # ✅ NEW: "Forward tag" ON hai toh asli forward karo ("Forwarded From"
         # tag ke saath) — is mode mein caption customization possible nahi
@@ -387,7 +396,7 @@ async def _forward_single_message(client, message, chat_id, sender_client=None, 
                 from_chat_id=message.chat.id,
                 message_ids=message.id,
             )
-            _invalid_target_strikes.pop(chat_id, None)
+            _invalid_target_strikes.pop(_sk(cs, chat_id), None)
             return True
 
         has_customization = bool(
@@ -427,7 +436,7 @@ async def _forward_single_message(client, message, chat_id, sender_client=None, 
                 reply_markup=message.reply_markup,
                 **kw,
             )
-            _invalid_target_strikes.pop(chat_id, None)
+            _invalid_target_strikes.pop(_sk(cs, chat_id), None)
             return True
 
         if final_caption:
@@ -449,8 +458,26 @@ async def _forward_single_message(client, message, chat_id, sender_client=None, 
                 message_id=message.id,
                 src=message,
             )
-        _invalid_target_strikes.pop(chat_id, None)
+        _invalid_target_strikes.pop(_sk(cs, chat_id), None)
         return True
+
+    except (MediaCaptionTooLong, MessageTooLong) as e:
+        # ✅ Footer/template ki wajah se caption Telegram ki limit (1024 / 4096) se bada ho gaya —
+        # message gum hone se behtar hai: original caption ke saath bhej do.
+        logger.warning(f"Caption too long for {chat_id} ({type(e).__name__}) — sending original caption instead")
+        try:
+            await handle_flood(
+                _copy_keep_cover,
+                writer=writer,
+                chat_id=chat_id,
+                from_chat_id=message.chat.id,
+                message_id=message.id,
+                src=message,
+            )
+            return True
+        except Exception:
+            logger.exception(f"Original-caption fallback also failed -> {chat_id}")
+            return False
 
     except PeerIdInvalid as e:
         # ✅ FIX: yeh zyadatar TRANSIENT hota hai (peer cache miss, khaaskar
@@ -476,19 +503,24 @@ async def _forward_single_message(client, message, chat_id, sender_client=None, 
                     src=message,
                     caption=final_caption or None,
                 )
-                _invalid_target_strikes.pop(chat_id, None)
+                _invalid_target_strikes.pop(_sk(cs, chat_id), None)
                 return True
             except Exception:
                 pass
 
-        _invalid_target_strikes[chat_id] += 1
-        if _invalid_target_strikes[chat_id] >= STRIKE_LIMIT:
-            logger.warning(f"{chat_id} failed {STRIKE_LIMIT}x lagataar — ab DB se remove kar rahe hain.")
+        key = _sk(cs, chat_id)
+        now = time.monotonic()
+        if now - _strike_last.get(key, 0) >= STRIKE_GAP:    # ek batch ke kai messages = 1 strike
+            _strike_last[key] = now
+            _invalid_target_strikes[key] += 1
+        if _invalid_target_strikes[key] >= STRIKE_LIMIT:
+            logger.warning(f"{chat_id} (user {key[0]}) failed {STRIKE_LIMIT}x lagataar — ab DB se remove kar rahe hain.")
             try:
-                await database.remove_invalid_target(chat_id)
+                await database.remove_invalid_target(chat_id, user_id=key[0])
             except Exception as db_err:
                 logger.error(f"DB cleanup failed for {chat_id}: {db_err}")
-            _invalid_target_strikes.pop(chat_id, None)
+            _invalid_target_strikes.pop(key, None)
+            _strike_last.pop(key, None)
         return False
 
     except ChatAdminRequired as e:
@@ -584,7 +616,7 @@ async def forward_album(client, album, chat_id, sender_client=None, caption_sett
         if cs.get("forward_tag"):
             await handle_flood(writer.forward_messages, chat_id=chat_id,
                                from_chat_id=from_chat, message_ids=[m.id for m in keep])
-            _invalid_target_strikes.pop(chat_id, None)
+            _invalid_target_strikes.pop(_sk(cs, chat_id), None)
             return len(keep)
 
         # file_id sirf usi account ke liye valid hai jisne message fetch kiya — writer se fresh lo
@@ -631,7 +663,7 @@ async def forward_album(client, album, chat_id, sender_client=None, caption_sett
                 raise ValueError("unsupported album item")
 
         await handle_flood(writer.send_media_group, chat_id=chat_id, media=media)
-        _invalid_target_strikes.pop(chat_id, None)
+        _invalid_target_strikes.pop(_sk(cs, chat_id), None)
         return len(keep)
 
     except Exception as e:
@@ -693,6 +725,7 @@ async def forward_buffered_messages(client, messages, chat_id, sender_client=Non
 # ================= QUEUE WORKER =================
 _bg_tasks = set()
 _source_locks: dict = {}
+_log_lock = asyncio.Lock()   # log channel pe ek time mein ek hi message (flood se bachne ke liye)
 
 
 def _spawn(coro):
@@ -719,16 +752,17 @@ async def _post_forward(client, user_id, succeeded, msg_count, source_title, sou
             await database.increment_forward_count(user_id, len(succeeded) * msg_count)
         except Exception:
             pass
-    for tid in succeeded:
-        try:
-            await log_forward_success(client, source_title, source_id, tid, msg_count)
-        except Exception:
-            pass
-    for tid, err in final_failed:
-        try:
-            await log_forward_failed(client, source_id, tid, msg_count, err)
-        except Exception:
-            pass
+    async with _log_lock:
+        for tid in succeeded:
+            try:
+                await log_forward_success(client, source_title, source_id, tid, msg_count)
+            except Exception:
+                pass
+        for tid, err in final_failed:
+            try:
+                await log_forward_failed(client, source_id, tid, msg_count, err)
+            except Exception:
+                pass
 
 
 async def process_queue(client):
@@ -933,6 +967,18 @@ async def process_buffered_messages(source_chat_id, source_client=None):
 
         logger.info(f"Processing {len(messages)} buffered msgs from {source_chat_id}")
 
+        # ✅ Album ke saare items ek hi text maane jaate hain (caption sirf pehle item pe hota hai) —
+        # warna whitelist/blacklist lagne par baaki items gum ho jaate the aur album tut jaata tha.
+        _group_text = {}
+        for m in messages:
+            gid = getattr(m, "media_group_id", None)
+            if gid:
+                _group_text[gid] = _group_text.get(gid, "") + " " + (m.text or m.caption or "")
+
+        def _msg_text(m):
+            gid = getattr(m, "media_group_id", None)
+            return (_group_text[gid] if gid else (m.text or m.caption or "")).lower()
+
         source_title = _title_cache.get(source_chat_id, str(source_chat_id))
         if source_chat_id not in _title_cache and source_client:
             try:
@@ -996,7 +1042,7 @@ async def process_buffered_messages(source_chat_id, source_client=None):
                 if user_filters:
                     filtered_messages = []
                     for msg in messages:
-                        text = (msg.text or msg.caption or "").lower()
+                        text = _msg_text(msg)
                         if any(w in text for w in user_filters):
                             filtered_messages.append(msg)
                     if not filtered_messages:
@@ -1010,7 +1056,7 @@ async def process_buffered_messages(source_chat_id, source_client=None):
                 if user_blacklist:
                     messages_to_send = [
                         msg for msg in messages_to_send
-                        if not any(w in (msg.text or msg.caption or "").lower() for w in user_blacklist)
+                        if not any(w in _msg_text(msg) for w in user_blacklist)
                     ]
                     if not messages_to_send:
                         logger.info(f"All messages blacklisted for {label}")
