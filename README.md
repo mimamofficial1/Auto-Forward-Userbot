@@ -62,7 +62,7 @@ The Bot Is Configured Using .
 1. **Clone the repository:**
    ```bash
    git clone https://github.com/NBBotz/Auto-Forward-Bot.git
-   cd SilentXForward
+   cd Mrn_OfficialXForward
    ```
 
 2. **Install dependencies:**

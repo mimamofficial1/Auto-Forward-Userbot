@@ -6,9 +6,9 @@ import logging
 from datetime import datetime, timezone, timedelta
 from aiohttp import web
 from pyrogram import Client
-from SilentXForward.forward import start_forwarder, stop_forwarder
-from SilentXForward import web_server
-from SilentXForward.logger import send_log
+from Mrn_OfficialXForward.forward import start_forwarder, stop_forwarder
+from Mrn_OfficialXForward import web_server
+from Mrn_OfficialXForward.logger import send_log
 from config import API_ID, API_HASH, BOT_TOKEN, TG_WORKERS, WEB_SERVER, PORT, APP_URL
 
 logging.basicConfig(level=logging.INFO)
@@ -63,13 +63,13 @@ async def send_restart_message(client):
 class Bot(Client):
     def __init__(self):
         super().__init__(
-            "SilentXForwardBot",
+            "Mrn_OfficialXForwardBot",
             api_id=API_ID,
             api_hash=API_HASH,
             bot_token=BOT_TOKEN,
             workers=TG_WORKERS,
             sleep_threshold=10,
-            plugins={"root": "SilentXForward"}
+            plugins={"root": "Mrn_OfficialXForward"}
         )
 
     async def start(self, *args, **kwargs):
@@ -91,7 +91,7 @@ class Bot(Client):
             logger.warning(f"Restart message failed: {e}")
 
         try:
-            from SilentXForward.oldforward import resume_jobs
+            from Mrn_OfficialXForward.oldforward import resume_jobs
             await resume_jobs(self)     # adhoore Old Forward jobs wahin se aage chalenge
         except Exception as e:
             logger.warning(f"Old-forward resume failed: {e}")
