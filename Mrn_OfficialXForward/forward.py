@@ -7,9 +7,10 @@ from pyrogram import Client, filters, enums
 from pyrogram.types import InputMediaPhoto, InputMediaVideo, InputMediaAudio, InputMediaDocument
 from pyrogram.errors import (FloodWait, RPCError, ChannelInvalid, ChannelPrivate, ChatAdminRequired,
                              PeerIdInvalid, BadRequest, MediaCaptionTooLong, MessageTooLong)
-from SilentXForward import database
-from SilentXForward import caption as caption_engine
-from SilentXForward.cover_copy import has_cover, copy_with_cover, COVER_SUPPORTED
+from Mrn_OfficialXForward import database
+from Mrn_OfficialXForward import caption as caption_engine
+from Mrn_OfficialXForward import smartdup
+from Mrn_OfficialXForward.cover_copy import has_cover, copy_with_cover, COVER_SUPPORTED
 import config as cfg
 
 # ================= CONFIG =================
@@ -341,20 +342,16 @@ async def _copy_keep_cover(writer, chat_id, from_chat_id, message_id, src=None, 
 
 
 # ================= DUPLICATE PROTECTION =================
-def _file_unique_id(msg):
-    """Message ki media ka file_unique_id (alag sources se aayi same file ka ID same hota hai).
+def _file_unique_id(msg, mode=None):
+    """Message ki media ka FileKey (file_unique_id + 🧬 Smart Duplicate ki extra fingerprints).
     Text / poll / location / sticker pe None — unpe duplicate check nahi lagta."""
-    for attr in ("video", "document", "audio", "animation", "voice", "video_note", "photo"):
-        media = getattr(msg, attr, None)
-        if media:
-            return getattr(media, "file_unique_id", None)
-    return None
+    return smartdup.file_key(msg, mode)
 
 
 async def forward_single_message(client, message, chat_id, sender_client=None, caption_settings: dict = None):
     cs = caption_settings or {}
     uid = cs.get("user_id")
-    fuid = _file_unique_id(message) if (uid and cs.get("skip_duplicates")) else None
+    fuid = _file_unique_id(message, cs.get("dup_mode")) if (uid and cs.get("skip_duplicates")) else None
 
     if fuid:
         pre = cs.get("_claims")
@@ -587,7 +584,7 @@ async def forward_album(client, album, chat_id, sender_client=None, caption_sett
     # Duplicate files hatao (har file ka alag claim)
     async def _yes():
         return True
-    fuids = [_file_unique_id(m) if dedup else None for m in album]
+    fuids = [_file_unique_id(m, cs.get("dup_mode")) if dedup else None for m in album]
     results = await asyncio.gather(*[
         database.claim_file(uid, chat_id, f) if f else _yes() for f in fuids])
     keep, claims = [], {}
@@ -703,7 +700,7 @@ async def forward_buffered_messages(client, messages, chat_id, sender_client=Non
     # ⚡ Duplicate-claims ek saath (parallel) — har message ke liye alag DB round-trip nahi
     cs = caption_settings or {}
     if cs.get("user_id") and cs.get("skip_duplicates"):
-        fu = {it[0].id: _file_unique_id(it[0]) for it in items if len(it) == 1}
+        fu = {it[0].id: _file_unique_id(it[0], cs.get("dup_mode")) for it in items if len(it) == 1}
         fu = {i: f for i, f in fu.items() if f}
         if len(fu) > 1:
             res = await asyncio.gather(*[database.claim_file(cs["user_id"], chat_id, f) for f in fu.values()])
@@ -753,7 +750,7 @@ def _src_lock(source_id, user_id):
 
 async def _post_forward(client, user_id, succeeded, msg_count, source_title, source_id, final_failed):
     """⚡ Count update + log channel messages — background mein, worker ko rokte nahi."""
-    from SilentXForward.logger import log_forward_success, log_forward_failed
+    from Mrn_OfficialXForward.logger import log_forward_success, log_forward_failed
     if succeeded and user_id:
         try:
             await database.increment_forward_count(user_id, len(succeeded) * msg_count)
@@ -806,6 +803,7 @@ async def process_queue(client):
                 "forward_tag": source_info.get("forward_tag", False),
                 "user_id": user_id,
                 "skip_duplicates": source_info.get("skip_duplicates", False),
+                "dup_mode": source_info.get("dup_mode"),
             }
             failed        = []
             succeeded     = []
@@ -1094,6 +1092,7 @@ async def process_buffered_messages(source_chat_id, source_client=None):
                     "remove_words": remove_words,
                     "forward_tag": content_filters.get("forward_tag", False),
                     "skip_duplicates": content_filters.get("skip_duplicates", True),
+                    "dup_mode": content_filters.get("dup_mode"),
                 }
 
                 await message_queue.put((messages_to_send.copy(), group_targets, "buffered", 0, sender, source_info))
