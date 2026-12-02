@@ -90,6 +90,12 @@ class Bot(Client):
         except Exception as e:
             logger.warning(f"Restart message failed: {e}")
 
+        try:
+            from SilentXForward.oldforward import resume_jobs
+            await resume_jobs(self)     # adhoore Old Forward jobs wahin se aage chalenge
+        except Exception as e:
+            logger.warning(f"Old-forward resume failed: {e}")
+
     async def stop(self, *args, **kwargs):
         logger.info("🛑 Stopping Auto Forwarding...")
         await stop_forwarder(self)
