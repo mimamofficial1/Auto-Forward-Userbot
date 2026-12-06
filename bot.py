@@ -91,12 +91,6 @@ class Bot(Client):
             logger.warning(f"Restart message failed: {e}")
 
         try:
-            from Mrn_OfficialXForward.premium_emoji import start_premium
-            await start_premium(self)   # premium emoji load (background mein)
-        except Exception as e:
-            logger.warning(f"Premium emoji start failed: {e}")
-
-        try:
             from Mrn_OfficialXForward.oldforward import resume_jobs
             await resume_jobs(self)     # adhoore Old Forward jobs wahin se aage chalenge
         except Exception as e:
