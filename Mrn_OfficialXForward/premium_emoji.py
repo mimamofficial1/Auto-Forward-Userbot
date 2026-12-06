@@ -1,11 +1,6 @@
 # Premium (animated custom) emoji for the WHOLE bot - in messages, captions AND buttons.
-# Adapted for Mrn_OfficialXForward: this file + ONE call in bot.py (start_premium) - no env variable needed.
-#
-# WHERE it applies (safe by default):
-#   * the bot's OWN messages in private chats / groups (menus, replies, admin panel)  -> always
-#   * posts in CHANNELS (your forwarded posts, captions, footers)  -> OFF by default, turn on with
-#     /emojichannels on  (then it also works for your connected account's forwards)
-#
+# (Mrn_OfficialXForward: only the imports/startup/admin-filter were adapted - everything else is unchanged.)
+# This one file does everything; no other file is edited and no env variable / STRING_SESSION is needed.
 #
 # How it works
 #   Every message / caption / edit the bot sends goes through Client.invoke(). This plugin hooks
@@ -61,7 +56,8 @@ from Mrn_OfficialXForward.helper import is_staff
 
 logger = logging.getLogger(__name__)
 
-# ----- settings storage (one small MongoDB document) -----
+
+# ---- settings storage: ek chhota MongoDB document (original mein plugins.settings_db tha) ----
 _settings_col = database.db["premium_emoji_settings"]
 
 
@@ -99,7 +95,7 @@ _UNRELATED = {
 }
 
 _state = {
-    "loaded": False, "on": True, "btn_on": False, "chan_on": False, "map": {}, "rx": None,
+    "loaded": False, "on": True, "btn_on": False, "map": {}, "rx": None,
     "txt_fails": 0, "btn_fails": 0,
     "manual": {},      # emoji you mapped by hand (/setemoji)  - highest priority
     "auto": {},        # emoji found in the packs
@@ -170,7 +166,6 @@ async def _load_state():
     on, btn = st.get("premium_emoji"), st.get("premium_btn")
     _state["on"] = True if on is None else bool(on)
     _state["btn_on"] = False if btn is None else bool(btn)   # opt-in: run /emojibtn on to try it
-    _state["chan_on"] = bool(st.get("premium_emoji_channels"))   # opt-in: /emojichannels on
     manual = {}
     for pair in st.get("premium_emoji_map") or []:
         try:
@@ -312,6 +307,19 @@ async def _known_last_ids():
     Sources, cheapest first: our own memory of it, what channel_buttons.py has already tracked (its
     auto-button catch-up needs the same number), and the live post the bot just received, if any."""
     out = dict(_state["sources"])
+    try:
+        from plugins.channel_buttons import _last as cb_last
+        for c, l in cb_last.items():
+            out[c] = max(out.get(c, 0), l)
+    except Exception:
+        pass
+    try:
+        from plugins.channel_buttons import _lastcol
+        async for d in _lastcol.find({}):
+            if isinstance(d.get("_id"), int) and d.get("last"):
+                out[d["_id"]] = max(out.get(d["_id"], 0), d["last"])
+    except Exception:
+        pass
     return {c: l for c, l in out.items() if c < 0 and c != _log_channel_id_full()}
 
 
@@ -448,6 +456,12 @@ async def _autoload_packs(client):
         ok[name] = len(got)
         for k, v in got.items():
             auto.setdefault(k, v)
+    try:                                             # auto-button channels are broadcast channels by definition
+        from plugins.channel_buttons import _env_ids, _load_enabled
+        for c in set(await _load_enabled()) | set(_env_ids):
+            _mark_broadcast(c)
+    except Exception:
+        pass
     style = {}
     for sid, ah in _state["style_packs"]:                # your own packs, remembered from earlier posts
         try:
@@ -572,17 +586,20 @@ async def _notify_admin(client):
         logger.info(f"[premium_emoji] status message not sent: {type(e).__name__}")
 
 
-async def _startup_work(client):
-    await _autoload_packs(client)
-    await asyncio.sleep(25)                  # let _backfill_then_report finish first
-    await _notify_admin(client)
-
-
-async def start_premium(client):
-    """bot.py Bot.start() isse bot chalu hote hi bulata hai. Settings turant load hoti hain,
-    packs background mein (bot ka start rukta nahi)."""
+async def _startup(bot):
+    for _ in range(90):   # wait (up to ~3 min) until the bot is fully started
+        if bot.is_connected and getattr(bot, "me", None) is not None:
+            break
+        await asyncio.sleep(2)
+    else:
+        return
     await _load_state()
-    _spawn(_startup_work(client))
+    await _autoload_packs(bot)
+    await asyncio.sleep(25)                  # let _backfill_then_report finish first
+    await _notify_admin(bot)
+
+
+_boot = {"spawned": False}
 
 
 async def _save_map():
@@ -793,27 +810,19 @@ def _mark_broadcast(chat_id):
         pass
 
 
-def _allowed(client, peer) -> bool:
-    """Channels: sirf jab /emojichannels on ho (phir kisi bhi account ke forwards pe). Baaki chats
-    (private / group): sirf bot ke apne messages pe - connected account ke kaam mein kabhi haath nahi."""
-    if isinstance(peer, raw.types.InputPeerChannel):
-        return bool(_state["chan_on"])
-    return bool(getattr(client, "bot_token", None))
-
-
 def _skip_peer(peer) -> bool:
     return isinstance(peer, raw.types.InputPeerChannel) and (
         peer.channel_id == _log_channel_id or peer.channel_id in _skip_channels
     )
 
 
-def _targets(client, query):
+def _targets(query):
     f = raw.functions.messages
     t = type(query)
     if t in (f.SendMessage, f.SendMedia, f.EditMessage):
-        return [] if (_skip_peer(query.peer) or not _allowed(client, query.peer)) else [query]
+        return [] if _skip_peer(query.peer) else [query]
     if t is f.SendMultiMedia:
-        return [] if (_skip_peer(query.peer) or not _allowed(client, query.peer)) else list(query.multi_media)
+        return [] if _skip_peer(query.peer) else list(query.multi_media)
     return []
 
 
@@ -872,7 +881,10 @@ async def _blame(kind, peer):
 
 
 async def _invoke(self, query, *args, **kwargs):
-    targets = _targets(self, query)
+    if not _boot["spawned"] and getattr(self, "bot_token", None):     # the bot itself (not a user account)
+        _boot["spawned"] = True
+        _spawn(_startup(self))
+    targets = _targets(query)
     if not targets:                      # login, downloads, reactions, ... : not our business
         return await _orig_invoke(self, query, *args, **kwargs)
     if not _state["loaded"]:
@@ -977,10 +989,10 @@ if not getattr(Client.invoke, "_premium_patched", False):
 
 # --------------------------------------------------------------------------- admin commands
 async def _staff_check(_, __, m):
-    return bool(m.from_user) and await is_staff(m.from_user.id)
+    return bool(m.from_user) and await is_staff(m.from_user.id)     # owner + /addadmin admins
 
 
-_ADMIN = filters.create(_staff_check)     # owner + /addadmin admins
+_ADMIN = filters.create(_staff_check)
 
 
 def _learn_from(m: Message) -> dict:
@@ -1062,21 +1074,6 @@ async def emoji_off_cmd(client, message: Message):
     _state["on"] = False
     await update_setting("premium_emoji", False)
     await message.reply_text("<b>Premium emoji (text) OFF.</b> Mappings saved hain, <code>/emojion</code> se wapas chalu karo.")
-
-
-@Client.on_message(filters.command("emojichannels") & filters.private & _ADMIN)
-async def emoji_channels_cmd(client, message: Message):
-    await _ensure_loaded()
-    arg = message.command[1].lower() if len(message.command) > 1 else ""
-    if arg in ("on", "off"):
-        _state["chan_on"] = arg == "on"
-        await update_setting("premium_emoji_channels", _state["chan_on"])
-    await message.reply_text(
-        f"<b>Channel posts mein premium emoji:</b> {'ON ✅' if _state['chan_on'] else 'OFF ❌'}\n\n"
-        "ON hone par forward hui posts / captions / footer ke emoji bhi premium ban jaate hain "
-        "(jis account se post jaa rahi hai usse Telegram Premium hona chahiye, warna normal dikhte hain).\n\n"
-        "<code>/emojichannels on</code> · <code>/emojichannels off</code>"
-    )
 
 
 @Client.on_message(filters.command("emojibtn") & filters.private & _ADMIN)
@@ -1182,12 +1179,11 @@ async def emoji_status_cmd(client, message: Message):
     listing = " ".join(m) if m else "—"
     await message.reply_text(
         f"<b>Premium emoji (text):</b> {'ON ✅' if _state['on'] else 'OFF ❌'}\n"
-        f"<b>Button icons:</b> {'ON ✅' if _state['btn_on'] else 'OFF ❌'}\n"
-        f"<b>Channel posts:</b> {'ON ✅' if _state['chan_on'] else 'OFF ❌'}\n\n"
+        f"<b>Button icons:</b> {'ON ✅' if _state['btn_on'] else 'OFF ❌'}\n\n"
         f"{_report_text()}\n"
         f"<b>Haath se set:</b> {len(_state['manual'])}\n\n"
         "<code>/emojipack</code> · <code>/setemoji</code> · <code>/delemoji</code> · <code>/emojion</code> · "
-        "<code>/emojioff</code> · <code>/emojibtn on|off</code> · <code>/emojichannels on|off</code>"
+        "<code>/emojioff</code> · <code>/emojibtn on|off</code>"
     )
 
 
