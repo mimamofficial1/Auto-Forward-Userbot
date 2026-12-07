@@ -86,6 +86,12 @@ class Bot(Client):
         logger.info(f"✅ Auto Forwarding Started — workers: {len(tasks)}")
 
         try:
+            from Mrn_OfficialXForward.fontstyle import load_font
+            await load_font()           # saved font (/font) wapas lagao
+        except Exception as e:
+            logger.warning(f"Font load failed: {e}")
+
+        try:
             await send_restart_message(self)
         except Exception as e:
             logger.warning(f"Restart message failed: {e}")
