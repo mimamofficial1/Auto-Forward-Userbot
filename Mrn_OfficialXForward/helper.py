@@ -9,6 +9,7 @@ from pyrogram.errors import (
 )
 
 import config as cfg
+from Mrn_OfficialXForward import panel
 from Mrn_OfficialXForward import database, ui
 from Mrn_OfficialXForward.ui import esc, code, note, screen, usage, kv, bullets, numbered, quote, btn, kb, nav
 from Mrn_OfficialXForward.fsub import check_fsub, send_fsub_message, fsub_verify_callback
@@ -35,6 +36,8 @@ async def send(message, text: str, markup=None):
 
 
 async def edit(message, text: str, markup=None):
+    if getattr(message, "photo", None):      # settings panel = photo message: caption badlo, image rehne do
+        return await panel.edit_caption(message, text, markup)
     return await message.edit_text(ui.finish(text), parse_mode=HTML, reply_markup=markup, disable_web_page_preview=True)
 
 
@@ -214,7 +217,7 @@ async def cb_go(client, callback_query):
             text, markup = await _render_scope_picker(client, user_id)
         else:
             text, markup = await _main_menu(client, user_id)
-        return await send(msg, text, markup)
+        return await panel.send_settings(msg, text, markup)
     if where == "help":
         await callback_query.answer()
         text, markup = ui.guide_home(await is_staff(user_id))
@@ -1353,13 +1356,13 @@ async def cmd_settings_menu(client, message: Message):
         text, markup = await _render_scope_picker(client, user_id)
     else:
         text, markup = await _main_menu(client, user_id)
-    await send(message, text, markup)
+    await panel.send_settings(message, text, markup)
 
 
 @Client.on_message(filters.command("customfilters") & filters.private)
 async def cmd_customfilters(client, message: Message):
     text, markup = await _render_customfilters(message.from_user.id)
-    await send(message, text, markup)
+    await panel.send_settings(message, text, markup)
 
 
 # ==================== MENU ROUTER ====================
@@ -1377,6 +1380,8 @@ async def cb_menu_router(client, callback_query):
 
     if key == "back":
         await callback_query.answer()
+        if getattr(msg, "photo", None):      # settings image -> Start image
+            return await panel.edit_to_image(msg, START_IMAGE, ui.START_TEXT, ui.start_buttons())
         return await edit(msg, ui.START_TEXT, ui.start_buttons())
 
     if key == "close":
@@ -1696,4 +1701,4 @@ async def settings_menu_input_handler(client, message: Message):
         text, markup = await _main_menu(client, user_id)
         text = f"{msg}\n\n{text}" if msg else text
 
-    await send(message, text, markup)
+    await panel.send_settings(message, text, markup)

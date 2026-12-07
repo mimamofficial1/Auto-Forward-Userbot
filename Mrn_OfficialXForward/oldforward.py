@@ -23,7 +23,7 @@ from datetime import datetime, timedelta
 from pyrogram import Client, filters, enums
 
 import config as cfg
-from Mrn_OfficialXForward import database, ui, smartdup
+from Mrn_OfficialXForward import database, ui, smartdup, panel
 from Mrn_OfficialXForward import forward as fwd
 from Mrn_OfficialXForward.ui import esc, code, note, screen, usage, kv, quote, btn, kb, nav
 from Mrn_OfficialXForward.logger import send_log
@@ -46,6 +46,7 @@ SPEEDS = {
 _jobs = database.db["old_forward_jobs"]
 _runners: dict = {}     # user_id -> Runner
 _wiz: dict = {}         # user_id -> wizard state (in-memory; sirf setup ke dauran)
+_photo_msgs: set = set()   # (chat_id, msg_id) jo photo (settings panel) messages hain — unka caption edit hota hai
 
 
 # ═══════════════════════════ range parse ═══════════════════════════
@@ -250,14 +251,18 @@ class Runner:
         self.task = None
         self.chat_id = job.get("chat_id")
         self.msg_id = job.get("msg_id")
+        if job.get("photo") and self.chat_id and self.msg_id:
+            _photo_msgs.add((self.chat_id, self.msg_id))
         self._last_ui = 0.0
         self._t0 = None
         self._done0 = 0
 
     # ----- UI -----
-    def bind(self, chat_id, msg_id):
+    def bind(self, chat_id, msg_id, photo: bool = False):
         self.chat_id, self.msg_id = chat_id, msg_id
-        self.job["chat_id"], self.job["msg_id"] = chat_id, msg_id
+        self.job["chat_id"], self.job["msg_id"], self.job["photo"] = chat_id, msg_id, bool(photo)
+        if photo:
+            _photo_msgs.add((chat_id, msg_id))
 
     def rate(self):
         if self._t0 is None:
@@ -274,9 +279,9 @@ class Runner:
             return
         self._last_ui = now
         try:
-            await self.client.edit_message_text(
-                self.chat_id, self.msg_id, ui.finish(job_card(self.job, self.rate())),
-                parse_mode=HTML, reply_markup=job_buttons(self.job), disable_web_page_preview=True)
+            await panel.edit_by_id(
+                self.client, self.chat_id, self.msg_id, job_card(self.job, self.rate()),
+                job_buttons(self.job), photo=(self.chat_id, self.msg_id) in _photo_msgs)
         except Exception as e:      # MessageNotModified / FloodWait / message deleted — job nahi rukta
             logger.debug(f"progress edit skipped: {e}")
 
@@ -582,13 +587,14 @@ _register_menus()
 
 async def _edit_ids(client, chat_id, msg_id, text, markup=None):
     try:
-        await client.edit_message_text(chat_id, msg_id, ui.finish(text), parse_mode=HTML,
-                                       reply_markup=markup, disable_web_page_preview=True)
+        await panel.edit_by_id(client, chat_id, msg_id, text, markup, photo=(chat_id, msg_id) in _photo_msgs)
     except Exception as e:
         logger.debug(f"wizard edit skipped: {e}")
 
 
 async def _edit_cb(client, cq, text, markup=None):
+    if getattr(cq.message, "photo", None):          # settings panel (image) — caption edit hoga
+        _photo_msgs.add((cq.message.chat.id, cq.message.id))
     await _edit_ids(client, cq.message.chat.id, cq.message.id, text, markup)
 
 
@@ -707,6 +713,9 @@ async def cb_old(client, cq):
     uid = cq.from_user.id
     action = cq.matches[0].group(1)
     chat_id, msg_id = cq.message.chat.id, cq.message.id
+    is_photo = bool(getattr(cq.message, "photo", None))
+    if is_photo:
+        _photo_msgs.add((chat_id, msg_id))
 
     # ---------- job controls ----------
     if action in ("pause", "resume", "stop", "refresh"):
@@ -715,7 +724,7 @@ async def cb_old(client, cq):
             await cq.answer("No active job.")
             text, markup = await _render_old(uid)
             return await _edit_cb(client, cq, text, markup)
-        r.bind(chat_id, msg_id)
+        r.bind(chat_id, msg_id, is_photo)
         if action == "pause":
             await cq.answer("Paused")
             return await r.pause()
@@ -728,7 +737,7 @@ async def cb_old(client, cq):
             await cq.answer("Stopping…")
             return await r.stop()
         await cq.answer()
-        await r.save("chat_id", "msg_id")
+        await r.save("chat_id", "msg_id", "photo")
         return await r.push_ui(force=True)
 
     # ---------- wizard ----------
@@ -825,7 +834,7 @@ async def cb_old(client, cq):
                "target_label": st["target_label"], "range_text": describe_range(st["range"]),
                "order": st["order"], "speed": st["speed"], "total": len(ids), "pos": 0, "done": 0,
                "sent": 0, "dups": 0, "failed": 0, "filtered": 0, "status": "running",
-               "started_at": datetime.utcnow(), "chat_id": chat_id, "msg_id": msg_id, "ids": ids}
+               "started_at": datetime.utcnow(), "chat_id": chat_id, "msg_id": msg_id, "photo": is_photo, "ids": ids}
         await _jobs.insert_one(dict(job))
         job.pop("ids")
         r = Runner(client, job)

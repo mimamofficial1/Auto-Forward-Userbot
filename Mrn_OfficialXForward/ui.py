@@ -66,7 +66,170 @@ def bold_all(text: str) -> str:
     return "".join(out)
 
 
-finish = bold_all  # the one call every outgoing UI message goes through
+# ═══════════════════════════ font styles ═══════════════════════════
+# finish() ab poore bot ka font badalta hai. Sirf a–z letters badalte hain — <code>/<pre> (ID, commands,
+# user ke words), links, @username, /commands, emoji, digits aur HTML tags jaise ke taise rehte hain.
+#   smallcaps (default)  Sᴇᴛᴛɪɴɢs — pehla bada akshar rehta hai, baaki small caps
+#   boldsans             𝗦𝗲𝘁𝘁𝗶𝗻𝗴𝘀
+#   serifbold            𝐒𝐞𝐭𝐭𝐢𝐧𝐠𝐬
+#   script               𝓢𝓮𝓽𝓽𝓲𝓷𝓰𝓼
+#   plain                purana tarika (poora message bold)
+import os
+
+
+def _alphabet(upper_start: int, lower_start: int) -> dict:
+    table = {}
+    for i in range(26):
+        table[ord("A") + i] = chr(upper_start + i)
+        table[ord("a") + i] = chr(lower_start + i)
+    return table
+
+
+_MATH_STYLES = {
+    "boldsans":  _alphabet(0x1D5D4, 0x1D5EE),
+    "serifbold": _alphabet(0x1D400, 0x1D41A),
+    "script":    _alphabet(0x1D4D0, 0x1D4EA),
+}
+FONTS = {"smallcaps": "Small Caps", "boldsans": "Bold Sans", "serifbold": "Bold Serif",
+         "script": "Script", "plain": "Plain Bold"}
+_font = os.environ.get("BOT_FONT", "smallcaps").lower()
+if _font not in FONTS:
+    _font = "smallcaps"
+
+
+def get_font() -> str:
+    return _font
+
+
+def set_font(name: str) -> bool:
+    global _font
+    if name not in FONTS:
+        return False
+    _font = name
+    return True
+
+
+_TOKEN = re.compile(r"(<[^>]*>|&#?\w+;)")
+_WORD = re.compile(r"[A-Za-z]+")
+_CMD_IN_CHUNK = re.compile(r"(?<![A-Za-z])/[A-Za-z]")
+
+
+def _sc_word(w: str) -> str:
+    if len(w) > 1 and w.isupper():          # ID, URL, OK — jaise hain waise
+        return w
+    if w[0].isupper():
+        return w[0] + w[1:].translate(_SMALLCAPS)
+    return w.translate(_SMALLCAPS)
+
+
+def _style_chunk(chunk: str, font: str) -> str:
+    # technical tokens ko mat chhedo: /command, @user, #tag, links, snake_case, 720p / v2.7.1 jaise digits wale
+    if chunk[0] in "/@#" or "://" in chunk or "t.me" in chunk or "www." in chunk or "_" in chunk:
+        return chunk
+    if any(c.isdigit() for c in chunk) or _CMD_IN_CHUNK.search(chunk):
+        return chunk
+    if font == "smallcaps":
+        return _WORD.sub(lambda m: _sc_word(m.group()), chunk)
+    table = _MATH_STYLES[font]
+    return chunk.translate(table)
+
+
+def stylize(html_text: str, font: str = None) -> str:
+    """HTML message ke text hisse ko chuna hua font do; tags, entities, <code> aur <pre> ko chhodo."""
+    font = font or _font
+    if font == "plain" or font not in FONTS:
+        return html_text
+    out, skip = [], 0
+    for part in _TOKEN.split(html_text):
+        if not part:
+            continue
+        if part[0] == "<":
+            m = re.match(r"</?\s*([A-Za-z-]+)", part)
+            if m and m.group(1).lower() in ("code", "pre"):
+                skip = max(0, skip + (-1 if part.startswith("</") else 1))
+            out.append(part)
+        elif part[0] == "&" and part.endswith(";"):
+            out.append(part)
+        elif skip:
+            out.append(part)
+        else:
+            out.append(re.sub(r"\S+", lambda m: _style_chunk(m.group(), font), part))
+    return "".join(out)
+
+
+def finish(text: str) -> str:
+    """The one call every outgoing UI message goes through."""
+    if _font == "plain":
+        return bold_all(text)
+    return stylize(text)
+
+
+def font_sample(font: str) -> str:
+    return stylize("<b>Settings</b> · Forwarding is On", font) if font != "plain" else bold_all("Settings · Forwarding is On")
+
+
+# ═══════════════════════════ photo captions (1024-char limit) ═══════════════════════════
+CAPTION_LIMIT = 1000     # Telegram: 1024 — thoda margin
+_VOID_OR_CLOSE = re.compile(r"</?([A-Za-z-]+)")
+
+
+def plain_len(html_text: str) -> int:
+    """Telegram caption kitne UTF-16 units ka maanta hai (tags nahi, entities 1 akshar)."""
+    s = html.unescape(re.sub(r"<[^>]*>", "", html_text))
+    return len(s.encode("utf-16-le")) // 2
+
+
+def fit_caption(html_text: str, limit: int = CAPTION_LIMIT):
+    """(caption, was_cut). Lamba ho to tags ko sahi band karte hue '…' tak kaat deta hai."""
+    if plain_len(html_text) <= limit:
+        return html_text, False
+    out, stack, used = [], [], 0
+    for part in _TOKEN.split(html_text):
+        if not part:
+            continue
+        if part[0] == "<":
+            m = _VOID_OR_CLOSE.match(part)
+            if m:
+                name = m.group(1).lower()
+                if part.startswith("</"):
+                    if name in stack:
+                        while stack and stack.pop() != name:
+                            pass
+                else:
+                    stack.append(name)
+            out.append(part)
+            continue
+        if part[0] == "&" and part.endswith(";"):
+            if used + 1 > limit - 1:
+                break
+            out.append(part); used += 1
+            continue
+        take = []
+        for ch in part:
+            w = 2 if ord(ch) > 0xFFFF else 1
+            if used + w > limit - 1:
+                break
+            take.append(ch); used += w
+        out.append("".join(take))
+        if len(take) < len(part):
+            break
+    out.append("…")
+    # jo tags khule reh gaye unhe band karo
+    closers = []
+    opened = []
+    for part in _TOKEN.split("".join(out)):
+        if part and part[0] == "<":
+            m = _VOID_OR_CLOSE.match(part)
+            if m:
+                n = m.group(1).lower()
+                if part.startswith("</"):
+                    if n in opened:
+                        while opened and opened.pop() != n:
+                            pass
+                else:
+                    opened.append(n)
+    closers = "".join(f"</{n}>" for n in reversed(opened))
+    return "".join(out) + closers, True
 
 
 # ═══════════════════════════ text primitives ═══════════════════════════
