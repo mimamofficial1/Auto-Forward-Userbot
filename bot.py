@@ -97,6 +97,12 @@ class Bot(Client):
             logger.warning(f"Restart message failed: {e}")
 
         try:
+            from Mrn_OfficialXForward.qualityorder import resume_held
+            await resume_held(self)     # restart se pehle roki hui qualities wapas bhejo
+        except Exception as e:
+            logger.warning(f"Quality-hold resume failed: {e}")
+
+        try:
             from Mrn_OfficialXForward.oldforward import resume_jobs
             await resume_jobs(self)     # adhoore Old Forward jobs wahin se aage chalenge
         except Exception as e:
