@@ -1151,6 +1151,7 @@ async def _main_menu(client, user_id: int):
         [btn("🔁 Replace Words", "menu:replace"), btn("🧹 Remove Words", "menu:removewords")],
         [btn("🎛 Content Types", "menu:customfilters"), btn("🗂 Routes", "menu:manage")],
         [btn("🧬 Smart Duplicate", "menu:dup"), btn("📜 Old Forward", "menu:oldfwd")],
+        [btn("📶 Quality Order", "menu:qo")],
         [btn("📈 Statistics", "menu:stats"), btn("📊 Status", "menu:status")],
         last,
     ]

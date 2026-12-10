@@ -394,6 +394,8 @@ DEFAULT_CONTENT_FILTERS = {
     "animation": True,
     "skip_duplicates": True,   # ✅ NEW: same file (file_unique_id) dobara same target pe post nahi hoga
     "dup_mode": "smart",       # 🧬 Smart Duplicate: file / smart / ultra  (string hai, toggle nahi hota)
+    "quality_order": False,    # 📶 Quality Order: ek episode ki qualities 240p -> 1080p ek line mein (alag ON/OFF)
+    "qo_wait": 10,             # 📶 kitne minute tak baaki qualities ka intezaar (2 / 5 / 10 / 20)
 }
 
 async def get_content_filters(user_id: int) -> dict:
@@ -405,7 +407,7 @@ async def get_content_filters(user_id: int) -> dict:
 
 async def toggle_content_filter(user_id: int, key: str) -> bool:
     """Toggle karo aur naya (updated) value return karo."""
-    if key not in DEFAULT_CONTENT_FILTERS or key == "dup_mode":
+    if key not in DEFAULT_CONTENT_FILTERS or key in ("dup_mode", "qo_wait"):
         raise ValueError(f"Unknown content filter key: {key}")
     cf = await get_content_filters(user_id)
     cf[key] = not cf[key]

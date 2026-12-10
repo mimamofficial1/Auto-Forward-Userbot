@@ -88,18 +88,27 @@ def size_key(size) -> str | None:
 
 
 # ─────────────────────────── title / quality parse ───────────────────────────
-_RES = re.compile(r"(?<![a-z0-9])(2160p|4k|1440p|1080p|720p|576p|540p|480p|360p|240p)(?![a-z0-9])")
+_RES = re.compile(r"(?<![a-z0-9])(2160p|4k|1440p|1080p|720p|576p|540p|480p|360p|288p|240p|216p)(?![a-z0-9])")
 _YEAR = re.compile(r"(?<![a-z0-9])(19\d{2}|20\d{2})(?![a-z0-9])")
 _SE = (
-    re.compile(r"(?<![a-z0-9])s(\d{1,2}) ?e(\d{1,3})(?![a-z0-9])"),
-    re.compile(r"(?<![a-z0-9])(\d{1,2})x(\d{2,3})(?![a-z0-9])"),
-    re.compile(r"(?<![a-z0-9])season (\d{1,2}) episode (\d{1,3})(?![a-z0-9])"),
+    re.compile(r"(?<![a-z0-9])s(\d{1,2}) ?e(\d{1,4})(?![a-z0-9])"),
+    re.compile(r"(?<![a-z0-9])(\d{1,2})x(\d{2,4})(?![a-z0-9])"),
+    re.compile(r"(?<![a-z0-9])season (\d{1,2}) episode (\d{1,4})(?![a-z0-9])"),
 )
 _EP = (
-    re.compile(r"(?<![a-z0-9])ep(?:isode)? ?(\d{1,3})(?![a-z0-9])"),
-    re.compile(r"(?<![a-z0-9])e(\d{1,3})(?![a-z0-9])"),
+    re.compile(r"(?<![a-z0-9])ep(?:isode)? ?(\d{1,4})(?![a-z0-9])"),
+    re.compile(r"(?<![a-z0-9])e(\d{1,4})(?![a-z0-9])"),
 )
 _SEASON = re.compile(r"(?<![a-z0-9])s(\d{1,2})(?![a-z0-9])")
+_MON = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+_DATES = (
+    (re.compile(r"(?<![a-z0-9])(\d{1,2})(?:st|nd|rd|th)? (jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*(?: (\d{4}))?(?![a-z0-9])"),
+     lambda m: f"d{m.group(3) or ''}-{m.group(2)}-{int(m.group(1)):02d}"),
+    (re.compile(r"(?<![a-z0-9])(20\d{2}) (\d{2}) (\d{2})(?![a-z0-9])"),
+     lambda m: f"d{m.group(1)}-{_MON[max(1, min(12, int(m.group(2)))) - 1]}-{int(m.group(3)):02d}"),
+    (re.compile(r"(?<![a-z0-9])(\d{2}) (\d{2}) (20\d{2})(?![a-z0-9])"),
+     lambda m: f"d{m.group(3)}-{_MON[max(1, min(12, int(m.group(2)))) - 1]}-{int(m.group(1)):02d}"),
+)
 
 _SRC = (
     ("cam",    re.compile(r"hd ?cam|cam ?rip|(?<![a-z0-9])cam(?![a-z0-9])")),
@@ -144,10 +153,17 @@ def parse_release(name: str) -> dict | None:
             ep = f"e{int(m.group(1)):02d}"
             cuts.append(m.start())
         else:
-            m = _SEASON.search(clean)
-            if m:
-                ep = f"s{int(m.group(1)):02d}"
-                cuts.append(m.start())
+            for pat, fmt in _DATES:                      # daily show: date hi episode hai
+                m = pat.search(clean)
+                if m:
+                    ep = fmt(m)
+                    cuts.append(m.start())
+                    break
+            if not ep:
+                m = _SEASON.search(clean)
+                if m:
+                    ep = f"s{int(m.group(1)):02d}"
+                    cuts.append(m.start())
 
     # quality
     res = None
@@ -187,6 +203,15 @@ def content_key(name: str) -> str | None:
     if not info or not (info["res"] or info["src"]):
         return None
     return "c:" + _h(describe_key(info))
+
+
+def episode_key(name: str):
+    """(key, info) — ek episode ki fingerprint, QUALITY AUR PLATFORM KE BINA (title + episode/date + language).
+    Naam mein episode/date ya quality na mile to (None, info). 📶 Quality Order isse episode pehchanta hai."""
+    info = parse_release(name)
+    if not info or not info["ep"] or not info["res"]:
+        return None, info
+    return "q:" + _h(f"{info['title']}|{info['ep']}|{'+'.join(info['langs'])}"), info
 
 
 def describe_key(info: dict) -> str:

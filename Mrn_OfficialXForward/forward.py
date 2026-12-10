@@ -776,6 +776,9 @@ async def process_queue(client):
     async def forward_target(chat_id, payload, ftype, sender_client, msg_delay, caption_settings):
         async with sem:
             if ftype == "buffered":
+                if caption_settings.get("quality_order"):      # 📶 episode ki files roko, 240p -> 1080p line mein bhejo
+                    from Mrn_OfficialXForward import qualityorder
+                    return await qualityorder.submit(client, payload, chat_id, sender_client, msg_delay, caption_settings)
                 return await forward_buffered_messages(
                     client, payload, chat_id,
                     sender_client=sender_client,
@@ -804,6 +807,8 @@ async def process_queue(client):
                 "user_id": user_id,
                 "skip_duplicates": source_info.get("skip_duplicates", False),
                 "dup_mode": source_info.get("dup_mode"),
+                "quality_order": source_info.get("quality_order", False),
+                "qo_wait": source_info.get("qo_wait", 10),
             }
             failed        = []
             succeeded     = []
@@ -1093,6 +1098,8 @@ async def process_buffered_messages(source_chat_id, source_client=None):
                     "forward_tag": content_filters.get("forward_tag", False),
                     "skip_duplicates": content_filters.get("skip_duplicates", True),
                     "dup_mode": content_filters.get("dup_mode"),
+                    "quality_order": content_filters.get("quality_order", False),
+                    "qo_wait": content_filters.get("qo_wait", 10),
                 }
 
                 await message_queue.put((messages_to_send.copy(), group_targets, "buffered", 0, sender, source_info))
