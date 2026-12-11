@@ -6,13 +6,16 @@ Problem: source par qualities ulta-pulta upload hoti hain aur alag episodes aapa
 
   1. Episode ki file aate hi roki jaati hai (episode = show ka naam + S01E05 ya date + language).
   2. Saari qualities aa jaayein to sorted order mein ek saath jaati hain. "Saari" ka matlab platform ki list:
-        JHS   240 · 360 · 480 · 720 · 1080
-        SLIV  240 · 360 · 540 · 720 · 1080
-        ZEE5  360 · 480 · 540/576 · 720 · 1080
-        SNXT  216/240/288 · 360 · 540/576 · 720 · 1080
-        DP    360 · 480 · 720 · 1080   ya   240 · 360 · 480 · 720
+        JHS (JSTAR)  240 · 360 · 480 · 720 · 1080
+        SLIV         240 · 360 · 540 · 720 · 1080
+        ZEE5         360 · 480 · 540/576 · 720 · 1080
+        SNXT         216/240/288 · 360 · 540/576 · 720 · 1080
+        DP           (240) · 360 · 480 · 720 · 1080   — 360–1080 wala set hi jaata hai; 240p mile to wo bhi
+                     (240–720 wale set ki sirf 240p). 360/480/720 do baar aayein to BADI file jaati hai.
+        AMZN, NF     AUTO — koi fixed list nahi; bot us show ki qualities khud seekhta hai
   3. Kuch quality na aaye to wait time (2/5/10/20 min) ke baad jitni aayi utni sorted order mein jaati hain.
-     Platform pehchan mein na aaye to 2 min tak koi nayi quality na aaye tab bhej di jaati hain.
+     AUTO / pehchan mein na aaye wale platform: pichhle episodes se seekhi hui qualities poori aate hi bhej di
+     jaati hain; pehli baar (ya seekhi list poori na ho) to 2 min tak nayi quality na aaye tab.
   4. Episodes ek ke baad ek: jo episode pehle aaya wahi pehle poora jaata hai, phir agla.
 
 Jin messages mein episode/date + quality na mile (movies, text, photo, albums) wo turant, pehle jaise forward hote hain.
@@ -35,6 +38,7 @@ HTML = enums.ParseMode.HTML
 
 WAITS = (2, 5, 10, 20)          # minutes
 SETTLE_UNKNOWN = 120            # platform na pehchana ho: itni der nayi quality na aaye to bhej do (seconds)
+GRACE = 90                      # DP: 360–1080 poore ho gaye, 240p ke liye itni der aur ruko (seconds)
 
 _S240 = frozenset({216, 240, 288})
 _S540 = frozenset({540, 576})
@@ -43,12 +47,19 @@ PLATFORMS = {
     "SLIV": [[{240}, {360}, _S540, {720}, {1080}]],
     "ZEE5": [[{360}, {480}, _S540, {720}, {1080}]],
     "SNXT": [[_S240, {360}, _S540, {720}, {1080}]],
-    "DP":   [[{360}, {480}, {720}, {1080}], [{240}, {360}, {480}, {720}]],
+    "DP":   [[{240}, {360}, {480}, {720}, {1080}]],      # poori list: 240p (agar ho) + 360–1080
 }
-_ALIASES = {"jhs": "JHS", "sliv": "SLIV", "sonyliv": "SLIV", "zee5": "ZEE5", "snxt": "SNXT", "dp": "DP"}
+MIN_PATTERNS = {            # itna aate hi bhejna shuru ho sakta hai (GRACE tak baaki ka intezaar karke)
+    "DP": [{360}, {480}, {720}, {1080}],
+}
+AUTO = ("AMZN", "NF")        # fixed list nahi — qualities khud seekhta hai
+_ALIASES = {"jhs": "JHS", "jstar": "JHS", "jiohotstar": "JHS", "sliv": "SLIV", "sonyliv": "SLIV",
+            "zee5": "ZEE5", "snxt": "SNXT", "dp": "DP",
+            "amzn": "AMZN", "amazon": "AMZN", "nf": "NF", "netflix": "NF"}
 _MEDIA = ("video", "document", "animation")
 
 _col = database.db["quality_hold"]
+_learn = database.db["quality_learn"]       # {_id: "PLATFORM|show"} -> heights jo is show mein aati rahi hain
 
 
 # ═══════════════════════════ pehchan ═══════════════════════════
@@ -67,8 +78,26 @@ def pattern_text(pattern) -> str:
     return " · ".join(_slot_text(s) for s in pattern)
 
 
-def is_complete(platform, heights: set) -> bool:
-    return any(all(slot & heights for slot in pattern) for pattern in PLATFORMS.get(platform, []))
+def is_complete(platform, heights: set, learned=None) -> bool:
+    if PLATFORMS.get(platform):
+        return any(all(slot & heights for slot in pattern) for pattern in PLATFORMS[platform])
+    return bool(learned) and set(learned) <= heights        # AUTO: seekhi hui list poori ho gayi
+
+
+def min_ok(platform, heights: set) -> bool:
+    pat = MIN_PATTERNS.get(platform)
+    return bool(pat) and all(slot & heights for slot in pat)
+
+
+def _fsize(m) -> int:
+    for a in _MEDIA:
+        media = getattr(m, a, None)
+        if media:
+            try:
+                return int(getattr(media, "file_size", 0) or 0)
+            except (TypeError, ValueError):
+                return 0
+    return 0
 
 
 def missing(platform, heights: set) -> str:
@@ -106,6 +135,7 @@ class Group:
         self.first = first or time.time()
         self.last = time.time()
         self.platform = None
+        self.learned = frozenset()
         self.changed = asyncio.Event()
         self.ready = False
         self.immediate = False
@@ -125,6 +155,31 @@ _groups: dict = {}
 
 def _lane(uid, tid) -> Lane:
     return _lanes.setdefault((uid, tid), Lane())
+
+
+def _learn_id(platform, title) -> str:
+    return f"{platform or 'unknown'}|{title}"
+
+
+async def _load_learned(platform, title) -> frozenset:
+    if PLATFORMS.get(platform):
+        return frozenset()
+    try:
+        doc = await _learn.find_one({"_id": _learn_id(platform, title)})
+        return frozenset(int(x) for x in (doc or {}).get("heights", []))
+    except Exception:
+        return frozenset()
+
+
+async def _remember(g: Group, heights):
+    """AUTO / unknown platform: is show mein jo qualities aayin unhe yaad rakho (list sirf badhti hai)."""
+    if PLATFORMS.get(g.platform) or not heights:
+        return
+    try:
+        await _learn.update_one({"_id": _learn_id(g.platform, g.info["title"])},
+                                {"$addToSet": {"heights": {"$each": sorted(heights)}}}, upsert=True)
+    except Exception as e:
+        logger.warning(f"quality learn save failed: {e}")
 
 
 async def _save(g: Group, h: int, m):
@@ -153,7 +208,10 @@ async def _hold(uid, tid, ident, m, client, sender, delay, cs, wait_s, persist=T
         g.task = asyncio.create_task(_run(g))
     g.items.append((h, m))
     g.last = time.time()
-    g.platform = g.platform or plat
+    if g.platform is None and plat:
+        g.platform = plat
+    if len(g.items) == 1 or not g.learned:
+        g.learned = await _load_learned(g.platform, g.info["title"])
     g.immediate = g.immediate or immediate
     if persist:
         await _save(g, h, m)
@@ -167,9 +225,12 @@ async def _run(g: Group):
             g.changed.clear()
             now = time.time()
             deadline = g.first + g.wait_s
+            heights = {h for h, _ in g.items}
             if not PLATFORMS.get(g.platform):
                 deadline = min(deadline, g.last + SETTLE_UNKNOWN)
-            if g.immediate or is_complete(g.platform, {h for h, _ in g.items}) or now >= deadline:
+            elif min_ok(g.platform, heights):                  # DP: 360–1080 aa gaye, 240p ka thoda intezaar
+                deadline = min(deadline, g.last + GRACE)
+            if g.immediate or is_complete(g.platform, heights, g.learned) or now >= deadline:
                 break
             try:
                 await asyncio.wait_for(g.changed.wait(), timeout=max(0.5, deadline - now))
@@ -193,8 +254,23 @@ async def _pump(lane: Lane):
 
 
 async def _send(g: Group):
-    items = sorted(g.items, key=lambda x: (x[0], x[1].id))          # 240p -> 1080p
+    # ek quality ek hi baar: DP ke do sets mein 360/480/720 dono mein aate hain — BADI file jaati hai
+    # (360–1080 wala set, 240–720 wale set se bada hota hai); barabar ho to jo pehle aayi.
+    best = {}
+    for h, m in g.items:
+        if h not in best or _fsize(m) > _fsize(best[h]):
+            best[h] = m
+    keep = []
+    for h, m in g.items:
+        if best[h] is m and all(m is not k for _, k in keep):
+            keep.append((h, m))
+        else:
+            logger.info(f"quality-order: dropping extra {h}p of {g.info['title']} {g.info['ep']}")
+            await _forget(g, m)
+    seen = {h for h, _ in keep}
+    items = sorted(keep, key=lambda x: (x[0], x[1].id))             # 240p -> 1080p
     logger.info(f"quality-order: sending {g.info['title']} {g.info['ep']} -> {[h for h, _ in items]}")
+    await _remember(g, seen)
     for h, m in items:
         try:
             await fwd.forward_buffered_messages(g.client, [m], g.tid, sender_client=g.sender,
@@ -298,19 +374,25 @@ async def _render_qo(user_id: int):
     plat_lines = []
     for name, patterns in PLATFORMS.items():
         for p in patterns:
-            plat_lines.append(f"{name} · {pattern_text(p)}")
+            txt = pattern_text(p)
+            if name == "DP":
+                txt = "(240) · 360 · 480 · 720 · 1080"
+            plat_lines.append(f"{name}{' (JSTAR)' if name == 'JHS' else ''} · {txt}")
+    plat_lines.append("AMZN · NF · auto (learns each show's qualities)")
     blocks = [
         quote(kv("Quality Order", ui.state(on, "On", "Off")) + "\n" + kv("Wait up to", f"{wait} min")),
         "Files of one episode go together in a line, <b>240p → 1080p</b>. The next episode starts after the "
         "previous one is done. When every quality of the platform has arrived, sending starts at once; "
-        "if some never come, it starts after the wait time.",
+        "if some never come, it starts after the wait time. A quality that comes twice is sent once.",
         quote(esc("\n".join(plat_lines))),
+        "DP: only the 360–1080 set is sent. 240p goes along if it is there; if the same quality comes twice, "
+        "the bigger file is sent.",
     ]
     w = waiting(user_id)
     if w:
         lines = []
         for title, ep, hs, plat, hset in w[:5]:
-            lack = missing(plat, hset) if PLATFORMS.get(plat) else "…"
+            lack = missing(plat, hset) if PLATFORMS.get(plat) else "auto"
             lines.append(f"{title} {ep}\n  have {' '.join(str(h) for h in hs)} · need {lack}")
         blocks.append(quote(kv("Waiting now", f"{len(w)} episode(s)") + "\n" + esc("\n".join(lines))))
     text = screen("📶", "Quality Order", *blocks, subtitle=await helper._sub(user_id),
@@ -377,7 +459,10 @@ async def cmd_qcheck(client, message):
         lines = [f"Show: {info['title']}", f"Episode: {info['ep']}", f"Quality: {info['res']}",
                  f"Language: {', '.join(info['langs']) or '-'}", f"Platform: {plat or 'not recognised'}"]
         if PLATFORMS.get(plat):
-            lines.append("Expected: " + "  |  ".join(pattern_text(p) for p in PLATFORMS[plat]))
+            lines.append("Expected: " + ("(240) · 360 · 480 · 720 · 1080  — 240p only if it is there"
+                                       if plat == "DP" else "  |  ".join(pattern_text(p) for p in PLATFORMS[plat])))
+        elif plat in AUTO:
+            lines.append("Expected: auto — learned from this show's earlier episodes.")
         else:
             lines.append(f"Sent {SETTLE_UNKNOWN // 60} min after the last quality arrives.")
     await message.reply_text(ui.finish(screen("📶", "Qcheck", quote(esc("\n".join(lines))))), parse_mode=HTML)
