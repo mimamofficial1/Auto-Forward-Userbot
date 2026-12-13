@@ -10,8 +10,9 @@ Problem: source par qualities ulta-pulta upload hoti hain aur alag episodes aapa
         SLIV         240 · 360 · 540 · 720 · 1080
         ZEE5         360 · 480 · 540/576 · 720 · 1080
         SNXT         216/240/288 · 360 · 540/576 · 720 · 1080
-        DP           (240) · 360 · 480 · 720 · 1080   — 360–1080 wala set hi jaata hai; 240p mile to wo bhi
-                     (240–720 wale set ki sirf 240p). 360/480/720 do baar aayein to BADI file jaati hai.
+        DP           360 · 480 · 720 · 1080   — SAKHT: 1080p tak poori list aaye tabhi episode jaata hai;
+                     sirf 720p tak aaye to NAHI jaata (1080p ka intezaar, 6 ghante tak). 240p band;
+                     360/480/720 do baar aayein (do sets se) to BADI file jaati hai.
         AMZN, NF     AUTO — koi fixed list nahi; bot us show ki qualities khud seekhta hai
   3. Kuch quality na aaye to wait time (2/5/10/20 min) ke baad jitni aayi utni sorted order mein jaati hain.
      AUTO / pehchan mein na aaye wale platform: pichhle episodes se seekhi hui qualities poori aate hi bhej di
@@ -38,7 +39,6 @@ HTML = enums.ParseMode.HTML
 
 WAITS = (2, 5, 10, 20)          # minutes
 SETTLE_UNKNOWN = 120            # platform na pehchana ho: itni der nayi quality na aaye to bhej do (seconds)
-GRACE = 90                      # DP: 360–1080 poore ho gaye, 240p ke liye itni der aur ruko (seconds)
 
 _S240 = frozenset({216, 240, 288})
 _S540 = frozenset({540, 576})
@@ -47,10 +47,12 @@ PLATFORMS = {
     "SLIV": [[{240}, {360}, _S540, {720}, {1080}]],
     "ZEE5": [[{360}, {480}, _S540, {720}, {1080}]],
     "SNXT": [[_S240, {360}, _S540, {720}, {1080}]],
-    "DP":   [[{240}, {360}, {480}, {720}, {1080}]],      # poori list: 240p (agar ho) + 360–1080
+    "DP":   [[{360}, {480}, {720}, {1080}]],
 }
-MIN_PATTERNS = {            # itna aate hi bhejna shuru ho sakta hai (GRACE tak baaki ka intezaar karke)
-    "DP": [{360}, {480}, {720}, {1080}],
+STRICT = ("DP",)            # in platforms ka episode poori list aaye tabhi jaata hai, adhoora kabhi nahi
+PARK_MAX = 6 * 3600         # strict episode ka 1080p jaisi quality ke liye maximum intezaar (seconds)
+BLOCKED = {                 # is platform ki ye qualities kabhi forward nahi hoti (Quality Order ON ho tab)
+    "DP": {240},
 }
 AUTO = ("AMZN", "NF")        # fixed list nahi — qualities khud seekhta hai
 _ALIASES = {"jhs": "JHS", "jstar": "JHS", "jiohotstar": "JHS", "sliv": "SLIV", "sonyliv": "SLIV",
@@ -82,11 +84,6 @@ def is_complete(platform, heights: set, learned=None) -> bool:
     if PLATFORMS.get(platform):
         return any(all(slot & heights for slot in pattern) for pattern in PLATFORMS[platform])
     return bool(learned) and set(learned) <= heights        # AUTO: seekhi hui list poori ho gayi
-
-
-def min_ok(platform, heights: set) -> bool:
-    pat = MIN_PATTERNS.get(platform)
-    return bool(pat) and all(slot & heights for slot in pat)
 
 
 def _fsize(m) -> int:
@@ -139,6 +136,7 @@ class Group:
         self.changed = asyncio.Event()
         self.ready = False
         self.immediate = False
+        self.parked = False          # strict: wait time ke baad bhi poora nahi — lane se hata kar intezaar
         self.task = None
 
 
@@ -219,19 +217,29 @@ async def _hold(uid, tid, ident, m, client, sender, delay, cs, wait_s, persist=T
 
 
 async def _run(g: Group):
-    """Group kab tak ruke: poori list aa gayi ya wait khatam — phir 'ready'."""
+    """Group kab tak ruke: poori list aa gayi ya wait khatam — phir 'ready'.
+    STRICT platform (DP): adhoora kabhi nahi bhejta — poori list ka intezaar (PARK_MAX tak), warna chhod deta hai."""
+    discard = False
     try:
         while True:
             g.changed.clear()
             now = time.time()
-            deadline = g.first + g.wait_s
             heights = {h for h, _ in g.items}
-            if not PLATFORMS.get(g.platform):
-                deadline = min(deadline, g.last + SETTLE_UNKNOWN)
-            elif min_ok(g.platform, heights):                  # DP: 360–1080 aa gaye, 240p ka thoda intezaar
-                deadline = min(deadline, g.last + GRACE)
-            if g.immediate or is_complete(g.platform, heights, g.learned) or now >= deadline:
+            if g.immediate or is_complete(g.platform, heights, g.learned):
                 break
+            if g.platform in STRICT:
+                if now >= g.first + PARK_MAX:
+                    discard = True
+                    break
+                if not g.parked and now >= g.first + g.wait_s:
+                    await _park(g)                       # peeche wale episodes na ruken
+                deadline = g.first + (PARK_MAX if g.parked else g.wait_s)
+            else:
+                deadline = g.first + g.wait_s
+                if not PLATFORMS.get(g.platform):
+                    deadline = min(deadline, g.last + SETTLE_UNKNOWN)
+                if now >= deadline:
+                    break
             try:
                 await asyncio.wait_for(g.changed.wait(), timeout=max(0.5, deadline - now))
             except asyncio.TimeoutError:
@@ -239,9 +247,47 @@ async def _run(g: Group):
     except asyncio.CancelledError:
         raise
     except Exception:
-        logger.exception("quality-order group wait failed — sending what we have")
-    g.ready = True
-    await _pump(_lane(g.uid, g.tid))
+        logger.exception("quality-order group wait failed")
+        discard = g.platform in STRICT
+    lane = _lane(g.uid, g.tid)
+    if discard:
+        await _discard(g, lane)
+    elif g.parked:                                       # poori list aa gayi — apne block mein ek saath bhejo
+        _groups.pop((g.uid, g.tid, g.key), None)
+        async with lane.lock:
+            await _send(g)
+    else:
+        g.ready = True
+        await _pump(lane)
+
+
+async def _park(g: Group):
+    """Strict episode wait time tak poora nahi hua: lane se hatao taaki baaki episodes na ruken, intezaar jaari."""
+    lane = _lane(g.uid, g.tid)
+    g.parked = True
+    if g in lane.groups:
+        lane.groups.remove(g)
+    logger.info(f"quality-order: parked {g.info['title']} {g.info['ep']} — have {sorted({h for h, _ in g.items})}")
+    await _pump(lane)
+
+
+async def _discard(g: Group, lane: Lane):
+    """Strict episode ki poori list kabhi nahi aayi — kuch nahi bheja; DB saaf; log mein ek line."""
+    if g in lane.groups:
+        lane.groups.remove(g)
+    _groups.pop((g.uid, g.tid, g.key), None)
+    have = sorted({h for h, _ in g.items})
+    for _h, m in g.items:
+        await _forget(g, m)
+    logger.info(f"quality-order: dropped {g.info['title']} {g.info['ep']} — only {have} arrived")
+    try:
+        from Mrn_OfficialXForward.logger import send_log
+        await send_log(g.client, f"📶 <b>Quality Order</b>\n<b>Not sent</b> · {g.info['title']} {g.info['ep']}\n"
+                                 f"<b>Arrived</b> · {' '.join(str(h) for h in have)}p\n<b>Missing</b> · "
+                                 f"{missing(g.platform, set(have))}p")
+    except Exception as e:
+        logger.debug(f"discard log skipped: {e}")
+    await _pump(lane)
 
 
 async def _pump(lane: Lane):
@@ -293,6 +339,9 @@ async def submit(client, payload, chat_id, sender_client, msg_delay, cs):
         if ident is None:
             passthrough.append(m)
             continue
+        if ident[1] in BLOCKED.get(ident[2], ()):                # jaise DP ki 240p: forward hi nahi hoti
+            logger.info(f"quality-order: {ident[2]} {ident[1]}p is switched off — skipped ({ident[3]['title']} {ident[3]['ep']})")
+            continue
         await _hold(uid, chat_id, ident, m, client, sender_client, msg_delay, cs, wait_s)
     if not passthrough:
         return 0
@@ -304,10 +353,13 @@ def release_user(uid: int) -> int:
     """Quality Order OFF hone par roki hui files turant (sorted) bhej do."""
     n = 0
     for (u, _t, _k), g in list(_groups.items()):
-        if u == uid:
-            g.immediate = True
-            g.changed.set()
-            n += len(g.items)
+        if u != uid:
+            continue
+        if g.platform in STRICT and not is_complete(g.platform, {h for h, _ in g.items}):
+            continue                                    # DP adhoora: OFF karne par bhi nahi bhejna
+        g.immediate = True
+        g.changed.set()
+        n += len(g.items)
     return n
 
 
@@ -358,8 +410,9 @@ async def resume_held(client):
             if ident is None:
                 await _col.delete_one({"_id": d["_id"]})
                 continue
-            await _hold(uid, tid, ident, m, client, ub, cfg_t["delay"], cfg_t["cs"], 60,
-                        persist=False, immediate=True, first=d.get("first_ts"))
+            strict = ident[2] in STRICT          # adhoora DP seedha 'parked': aage ke episodes ko na roke
+            await _hold(uid, tid, ident, m, client, ub, cfg_t["delay"], cfg_t["cs"], 0.5 if strict else 60,
+                        persist=False, immediate=not strict, first=d.get("first_ts"))
             restored += 1
     if restored:
         logger.info(f"quality-order: restored {restored} held files after restart")
@@ -374,10 +427,7 @@ async def _render_qo(user_id: int):
     plat_lines = []
     for name, patterns in PLATFORMS.items():
         for p in patterns:
-            txt = pattern_text(p)
-            if name == "DP":
-                txt = "(240) · 360 · 480 · 720 · 1080"
-            plat_lines.append(f"{name}{' (JSTAR)' if name == 'JHS' else ''} · {txt}")
+            plat_lines.append(f"{name}{' (JSTAR)' if name == 'JHS' else ''} · {pattern_text(p)}")
     plat_lines.append("AMZN · NF · auto (learns each show's qualities)")
     blocks = [
         quote(kv("Quality Order", ui.state(on, "On", "Off")) + "\n" + kv("Wait up to", f"{wait} min")),
@@ -385,7 +435,8 @@ async def _render_qo(user_id: int):
         "previous one is done. When every quality of the platform has arrived, sending starts at once; "
         "if some never come, it starts after the wait time. A quality that comes twice is sent once.",
         quote(esc("\n".join(plat_lines))),
-        "DP: only the 360–1080 set is sent. 240p goes along if it is there; if the same quality comes twice, "
+        "DP: sent only when 360, 480, 720 and 1080 have all arrived. If 1080p is missing (only up to 720p), "
+        "it is NOT sent — it keeps waiting up to 6 hours for 1080p. 240p is switched off. If a quality comes twice, "
         "the bigger file is sent.",
     ]
     w = waiting(user_id)
@@ -459,8 +510,11 @@ async def cmd_qcheck(client, message):
         lines = [f"Show: {info['title']}", f"Episode: {info['ep']}", f"Quality: {info['res']}",
                  f"Language: {', '.join(info['langs']) or '-'}", f"Platform: {plat or 'not recognised'}"]
         if PLATFORMS.get(plat):
-            lines.append("Expected: " + ("(240) · 360 · 480 · 720 · 1080  — 240p only if it is there"
-                                       if plat == "DP" else "  |  ".join(pattern_text(p) for p in PLATFORMS[plat])))
+            lines.append("Expected: " + "  |  ".join(pattern_text(p) for p in PLATFORMS[plat]))
+            if plat in STRICT:
+                lines.append("Strict: the episode is sent only when the whole list has arrived.")
+            if info["res"] and int(info["res"].rstrip("p")) in BLOCKED.get(plat, ()):
+                lines.append(f"{info['res']} is switched off for {plat}: this file is NOT sent.")
         elif plat in AUTO:
             lines.append("Expected: auto — learned from this show's earlier episodes.")
         else:
