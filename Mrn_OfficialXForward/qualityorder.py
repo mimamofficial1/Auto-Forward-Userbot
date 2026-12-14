@@ -355,9 +355,7 @@ def release_user(uid: int) -> int:
     for (u, _t, _k), g in list(_groups.items()):
         if u != uid:
             continue
-        if g.platform in STRICT and not is_complete(g.platform, {h for h, _ in g.items}):
-            continue                                    # DP adhoora: OFF karne par bhi nahi bhejna
-        g.immediate = True
+        g.immediate = True                              # OFF = feature band: jo ruka hai sab (sorted) chala jaata hai
         g.changed.set()
         n += len(g.items)
     return n
