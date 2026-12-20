@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import html as _html
 import logging
 import os
 import re
@@ -298,15 +299,34 @@ async def _send_links(client, item, chat_id, sender_client, cs) -> int:
         claim = "l:" + hashlib.sha1("\n".join(urls).encode("utf-8")).hexdigest()[:20]
         if not await database.claim_file(uid, chat_id, claim):
             return 0
+    # ✅ FIX: footer (endtext) link-only message pe bhi lagao. Link pehle aata hai, footer uske neeche —
+    # isliye Telegram ka link preview image-post ke link se hi banta hai (footer ke link se nahi).
+    footer = caption_engine.to_html(cs.get("endtext", "") or "")
+    plain_text = "\n".join(urls)
     try:
         await _ensure_peer_resolved(writer, chat_id)
-        await handle_flood(
-            writer.send_message,
-            chat_id=chat_id,
-            text="\n".join(urls),
-            parse_mode=enums.ParseMode.DISABLED,        # URL mein _ * jaise akshar format na ban jaayen
-            disable_web_page_preview=False,
-        )
+        sent = False
+        if footer:
+            html_text = "\n".join(_html.escape(u, quote=False) for u in urls) + "\n\n" + footer
+            try:
+                await handle_flood(
+                    writer.send_message,
+                    chat_id=chat_id,
+                    text=html_text,
+                    parse_mode=enums.ParseMode.HTML,
+                    disable_web_page_preview=False,
+                )
+                sent = True
+            except MessageTooLong:
+                logger.warning(f"Link+footer too long for {chat_id} — sending link without footer")
+        if not sent:
+            await handle_flood(
+                writer.send_message,
+                chat_id=chat_id,
+                text=plain_text,
+                parse_mode=enums.ParseMode.DISABLED,    # URL mein _ * jaise akshar format na ban jaayen
+                disable_web_page_preview=False,
+            )
     except Exception:
         if claim:
             await database.release_file(uid, chat_id, claim)
