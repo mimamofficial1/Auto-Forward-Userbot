@@ -1,6 +1,8 @@
 import asyncio
+import hashlib
 import logging
 import os
+import re
 import time
 from collections import defaultdict
 from pyrogram import Client, filters, enums
@@ -247,6 +249,72 @@ async def handle_flood(func, **kwargs):
     raise Exception("Max retries exceeded in handle_flood")
 
 
+_URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
+
+
+def _clean_url(u: str) -> str:
+    u = u.rstrip(".,;:!?\"'»”’")
+    for close, opening in ((")", "("), ("]", "[")):
+        while u.endswith(close) and u.count(close) > u.count(opening):
+            u = u[:-1]
+    return u
+
+
+def _caption_links(msg) -> list:
+    """Caption ke saare links (plain text + hyperlink entities), bina repeat ke, order mein."""
+    urls = []
+    cap = getattr(msg, "caption", None)
+    if cap:
+        urls += [_clean_url(u) for u in _URL_RE.findall(str(cap))]
+        for e in (getattr(msg, "caption_entities", None) or []):
+            u = getattr(e, "url", None)
+            if u:
+                urls.append(u)
+    out = []
+    for u in urls:
+        if u and u not in out:
+            out.append(u)
+    return out
+
+
+def _is_link_post(msg) -> bool:
+    """🔗 Link Only: image (photo) post jiske caption mein link ho."""
+    return bool(getattr(msg, "photo", None)) and bool(_caption_links(msg))
+
+
+async def _send_links(client, item, chat_id, sender_client, cs) -> int:
+    """🔗 Image post se sirf link(s) text message ki tarah bhejo (Telegram khud link preview bana deta hai)."""
+    urls = []
+    for m in item:
+        for u in _caption_links(m):
+            if u not in urls:
+                urls.append(u)
+    if not urls:
+        return 0
+    writer = sender_client if sender_client else client
+    uid = cs.get("user_id")
+    claim = None
+    if uid and cs.get("skip_duplicates"):          # wahi link dobara us channel mein nahi
+        claim = "l:" + hashlib.sha1("\n".join(urls).encode("utf-8")).hexdigest()[:20]
+        if not await database.claim_file(uid, chat_id, claim):
+            return 0
+    try:
+        await _ensure_peer_resolved(writer, chat_id)
+        await handle_flood(
+            writer.send_message,
+            chat_id=chat_id,
+            text="\n".join(urls),
+            parse_mode=enums.ParseMode.DISABLED,        # URL mein _ * jaise akshar format na ban jaayen
+            disable_web_page_preview=False,
+        )
+    except Exception:
+        if claim:
+            await database.release_file(uid, chat_id, claim)
+        raise
+    _invalid_target_strikes.pop(_sk(cs, chat_id), None)
+    return 1
+
+
 def _content_type_allowed(msg, content_filters: dict) -> bool:
     """
     ✅ NEW: 'Custom Filters' — content-type ke hisaab se allow/block.
@@ -254,6 +322,8 @@ def _content_type_allowed(msg, content_filters: dict) -> bool:
     Jin types ka koi toggle nahi hai (poll, location, contact, voice,
     video_note, animation) — woh hamesha allowed rahenge.
     """
+    if content_filters.get("link_only") and _is_link_post(msg):
+        return True                                  # Link Only ON: link wali image post Photos OFF hone par bhi aati hai
     if getattr(msg, "sticker", None):
         return content_filters.get("sticker", True)
     if getattr(msg, "voice", None):
@@ -700,7 +770,8 @@ async def forward_buffered_messages(client, messages, chat_id, sender_client=Non
     # ⚡ Duplicate-claims ek saath (parallel) — har message ke liye alag DB round-trip nahi
     cs = caption_settings or {}
     if cs.get("user_id") and cs.get("skip_duplicates"):
-        fu = {it[0].id: _file_unique_id(it[0], cs.get("dup_mode")) for it in items if len(it) == 1}
+        fu = {it[0].id: _file_unique_id(it[0], cs.get("dup_mode")) for it in items
+              if len(it) == 1 and not (cs.get("link_only") and _is_link_post(it[0]))}
         fu = {i: f for i, f in fu.items() if f}
         if len(fu) > 1:
             res = await asyncio.gather(*[database.claim_file(cs["user_id"], chat_id, f) for f in fu.values()])
@@ -708,7 +779,9 @@ async def forward_buffered_messages(client, messages, chat_id, sender_client=Non
 
     for idx, item in enumerate(items):
         try:
-            if len(item) > 1:
+            if cs.get("link_only") and any(_is_link_post(m) for m in item):
+                success += await _send_links(client, item, chat_id, sender_client, cs)
+            elif len(item) > 1:
                 # ✅ NEW: album ek saath, ek hi group mein jaata hai
                 success += await forward_album(client, item, chat_id,
                                                sender_client=sender_client,
@@ -809,6 +882,7 @@ async def process_queue(client):
                 "dup_mode": source_info.get("dup_mode"),
                 "quality_order": source_info.get("quality_order", False),
                 "qo_wait": source_info.get("qo_wait", 10),
+                "link_only": source_info.get("link_only", False),
             }
             failed        = []
             succeeded     = []
@@ -1100,6 +1174,7 @@ async def process_buffered_messages(source_chat_id, source_client=None):
                     "dup_mode": content_filters.get("dup_mode"),
                     "quality_order": content_filters.get("quality_order", False),
                     "qo_wait": content_filters.get("qo_wait", 10),
+                    "link_only": content_filters.get("link_only", False),
                 }
 
                 await message_queue.put((messages_to_send.copy(), group_targets, "buffered", 0, sender, source_info))

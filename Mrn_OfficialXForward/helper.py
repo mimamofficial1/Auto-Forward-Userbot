@@ -1322,7 +1322,9 @@ async def _render_customfilters(user_id):
         "Choose which kinds of messages are forwarded. ✅ = forwarded, ❌ = skipped.",
         quote("<b>Forward Tag</b>\n✅ keeps the “Forwarded from” header (captions and footers cannot change).\n"
               "❌ sends a clean copy — recommended.\n\n"
-              "<b>Skip Duplicates</b>\n✅ the same file coming from another source is not posted again to the same channel."),
+              "<b>Skip Duplicates</b>\n✅ the same file coming from another source is not posted again to the same channel.\n\n"
+              "<b>Link Only</b>\n✅ from an image post, only the link in its caption is sent as a text message — "
+              "no image, no other text. Image posts without a link are forwarded as usual."),
         subtitle=await _sub(user_id),
     )
     def toggle(key):
@@ -1334,6 +1336,7 @@ async def _render_customfilters(user_id):
         [toggle("audio"), toggle("sticker")],
         [toggle("voice"), toggle("video_note")],
         [toggle("animation"), toggle("skip_duplicates")],
+        [toggle("link_only")],
         nav(),
     )
     return text, markup

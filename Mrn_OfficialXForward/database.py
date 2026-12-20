@@ -394,6 +394,7 @@ DEFAULT_CONTENT_FILTERS = {
     "animation": True,
     "skip_duplicates": True,   # ✅ NEW: same file (file_unique_id) dobara same target pe post nahi hoga
     "dup_mode": "smart",       # 🧬 Smart Duplicate: file / smart / ultra  (string hai, toggle nahi hota)
+    "link_only": False,        # 🔗 Link Only: image post se sirf caption ka link bhejo (Content Types ka toggle)
     "quality_order": False,    # 📶 Quality Order: ek episode ki qualities 240p -> 1080p ek line mein (alag ON/OFF)
     "qo_wait": 10,             # 📶 kitne minute tak baaki qualities ka intezaar (2 / 5 / 10 / 20)
 }

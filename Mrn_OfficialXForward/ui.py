@@ -540,6 +540,7 @@ CF_LABELS = {
     "video_note":  "Video Notes",
     "animation":   "GIFs",
     "skip_duplicates": "Skip Duplicates",
+    "link_only":    "Link Only",
 }
 
 RESET_WARN_TEXT = screen(

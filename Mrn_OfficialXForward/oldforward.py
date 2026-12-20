@@ -180,6 +180,7 @@ async def _load_target(uid: int, tid: int, own: set) -> dict:
             "caption_style": style or "default", "replace_rules": repl, "remove_words": rem,
             "forward_tag": cf.get("forward_tag", False), "user_id": uid,
             "skip_duplicates": cf.get("skip_duplicates", True), "dup_mode": cf.get("dup_mode"),
+            "link_only": cf.get("link_only", False),
         },
     }
 
