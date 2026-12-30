@@ -9,7 +9,7 @@ Problem: source par qualities ulta-pulta upload hoti hain aur alag episodes aapa
         JHS (JSTAR)  240 · 360 · 480 · 720 · 1080
         SLIV         240 · 360 · 540 · 720 · 1080
         ZEE5         360 · 480 · 540/576 · 720 · 1080
-        SNXT         216/240/288 · 360 · 540/576 · 720 · 1080
+        SNXT         180 · 216 · 288 · 360 · 540/576 · 720 · 1080
         DP           360 · 480 · 720 · 1080   — SAKHT: 1080p tak poori list aaye tabhi episode jaata hai;
                      sirf 720p tak aaye to NAHI jaata (1080p ka intezaar, 6 ghante tak). 240p band;
                      360/480/720 do baar aayein (do sets se) to BADI file jaati hai.
@@ -46,7 +46,7 @@ PLATFORMS = {
     "JHS":  [[{240}, {360}, {480}, {720}, {1080}]],
     "SLIV": [[{240}, {360}, _S540, {720}, {1080}]],
     "ZEE5": [[{360}, {480}, _S540, {720}, {1080}]],
-    "SNXT": [[_S240, {360}, _S540, {720}, {1080}]],
+    "SNXT": [[{180}, {216}, {288}, {360}, _S540, {720}, {1080}]],
     "DP":   [[{360}, {480}, {720}, {1080}]],
 }
 STRICT = ("DP",)            # in platforms ka episode poori list aaye tabhi jaata hai, adhoora kabhi nahi
@@ -95,6 +95,14 @@ def _fsize(m) -> int:
             except (TypeError, ValueError):
                 return 0
     return 0
+
+
+def _fid(m) -> str:
+    for a in _MEDIA:
+        media = getattr(m, a, None)
+        if media:
+            return getattr(media, "file_unique_id", None) or f"msg{m.id}"
+    return f"msg{m.id}"
 
 
 def missing(platform, heights: set) -> str:
@@ -225,7 +233,7 @@ async def _run(g: Group):
             g.changed.clear()
             now = time.time()
             heights = {h for h, _ in g.items}
-            if g.immediate or is_complete(g.platform, heights, g.learned):
+            if g.immediate or (g.platform not in AUTO and is_complete(g.platform, heights, g.learned)):
                 break
             if g.platform in STRICT:
                 if now >= g.first + PARK_MAX:
@@ -302,19 +310,31 @@ async def _pump(lane: Lane):
 async def _send(g: Group):
     # ek quality ek hi baar: DP ke do sets mein 360/480/720 dono mein aate hain — BADI file jaati hai
     # (360–1080 wala set, 240–720 wale set se bada hota hai); barabar ho to jo pehle aayi.
-    best = {}
-    for h, m in g.items:
-        if h not in best or _fsize(m) > _fsize(best[h]):
-            best[h] = m
     keep = []
-    for h, m in g.items:
-        if best[h] is m and all(m is not k for _, k in keep):
+    if g.platform in AUTO:
+        # AMZN / NF: ek hi quality (720p / 1080p) ki 2-3 alag files hoti hain — sab jaati hain.
+        # Sirf bilkul wahi file (same file_unique_id) dobara aaye to chhodte hain.
+        ids = set()
+        for h, m in g.items:
+            fid = _fid(m)
+            if fid in ids:
+                await _forget(g, m)
+                continue
+            ids.add(fid)
             keep.append((h, m))
-        else:
-            logger.info(f"quality-order: dropping extra {h}p of {g.info['title']} {g.info['ep']}")
-            await _forget(g, m)
+    else:
+        best = {}
+        for h, m in g.items:
+            if h not in best or _fsize(m) > _fsize(best[h]):
+                best[h] = m
+        for h, m in g.items:
+            if best[h] is m and all(m is not k for _, k in keep):
+                keep.append((h, m))
+            else:
+                logger.info(f"quality-order: dropping extra {h}p of {g.info['title']} {g.info['ep']}")
+                await _forget(g, m)
     seen = {h for h, _ in keep}
-    items = sorted(keep, key=lambda x: (x[0], x[1].id))             # 240p -> 1080p
+    items = sorted(keep, key=lambda x: (x[0], _fsize(x[1]), x[1].id))   # 240p -> 1080p, same quality: chhoti pehle
     logger.info(f"quality-order: sending {g.info['title']} {g.info['ep']} -> {[h for h, _ in items]}")
     await _remember(g, seen)
     for h, m in items:
@@ -431,7 +451,7 @@ async def _render_qo(user_id: int):
         quote(kv("Quality Order", ui.state(on, "On", "Off")) + "\n" + kv("Wait up to", f"{wait} min")),
         "Files of one episode go together in a line, <b>240p → 1080p</b>. The next episode starts after the "
         "previous one is done. When every quality of the platform has arrived, sending starts at once; "
-        "if some never come, it starts after the wait time. A quality that comes twice is sent once.",
+        "if some never come, it starts after the wait time. A quality that comes twice is sent once (AMZN / NF: every different file is sent).",
         quote(esc("\n".join(plat_lines))),
         "DP: sent only when 360, 480, 720 and 1080 have all arrived. If 1080p is missing (only up to 720p), "
         "it is NOT sent — it keeps waiting up to 6 hours for 1080p. 240p is switched off. If a quality comes twice, "

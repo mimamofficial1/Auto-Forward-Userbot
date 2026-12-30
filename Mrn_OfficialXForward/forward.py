@@ -9,7 +9,8 @@ from collections import defaultdict
 from pyrogram import Client, filters, enums
 from pyrogram.types import InputMediaPhoto, InputMediaVideo, InputMediaAudio, InputMediaDocument
 from pyrogram.errors import (FloodWait, RPCError, ChannelInvalid, ChannelPrivate, ChatAdminRequired,
-                             PeerIdInvalid, BadRequest, MediaCaptionTooLong, MessageTooLong)
+                             PeerIdInvalid, BadRequest, MediaCaptionTooLong, MessageTooLong,
+                             Forbidden, Unauthorized)
 from Mrn_OfficialXForward import database
 from Mrn_OfficialXForward import caption as caption_engine
 from Mrn_OfficialXForward import smartdup
@@ -27,6 +28,7 @@ TARGET_CONCURRENCY = 8   # ⚡ pehle 3 — zyada targets ek saath
 MSG_DELAY       = 0.1
 TARGET_DELAY    = 0.0    # ⚡ pehle 0.15 — ab worker agle batch ke liye turant free
 MAX_RETRIES     = 3
+NET_RETRIES     = 7      # network/server error pe ~1 minute tak koshish
 # ⏳ Download-bots video upload karke ~3s BAAD edit karke cover lagate hain. Isliye bina-cover wale
 # video ko itni der (max) rok ke rakhte hain; edit aate hi turant forward. 0 = band.
 # Hosting Variables mein COVER_WAIT=... se badal sakte ho.
@@ -40,6 +42,7 @@ message_queue  = asyncio.Queue()
 message_buffer = defaultdict(list)
 buffer_tasks   = {}
 buffer_timers  = {}   # ✅ NEW: tracks last message time per chat
+_buffer_errors = defaultdict(int)   # source -> lagataar processing failures
 _cover_wait: dict[int, dict[int, float]] = {}   # chat_id -> {msg_id: deadline} (cover ka intezaar)
 _title_cache: dict[int, str] = {}   # ⚡ source chat ka naam — har batch pe get_chat network call nahi
 
@@ -103,7 +106,7 @@ def _is_duplicate(chat_id: int, message_id: int) -> bool:
         return True
     seen_message_ids[chat_id].add(message_id)
     if len(seen_message_ids[chat_id]) > 500:
-        seen_message_ids[chat_id] = set(list(seen_message_ids[chat_id])[-500:])
+        seen_message_ids[chat_id] = set(sorted(seen_message_ids[chat_id])[-500:])
     return False
 
 
@@ -231,23 +234,25 @@ async def stop_all_userbots():
 
 # ================= FLOOD HANDLER =================
 async def handle_flood(func, **kwargs):
-    for attempt in range(MAX_RETRIES):
+    errors = floods = 0
+    while True:
         try:
             return await func(**kwargs)
         except FloodWait as e:
+            # FloodWait failure nahi hai — ruko aur dobara bhejo (pehle 3 baar ke baad message gum)
+            floods += 1
+            if floods > 30:
+                raise
             logger.warning(f"FloodWait: sleeping {e.value}s")
             await asyncio.sleep(e.value + 1)
-        except (ChannelInvalid, ChannelPrivate, ChatAdminRequired, BadRequest):
-            # ✅ Retry se koi fayda nahi (permanent error: caption bahut lamba, message nahi mila,
-            # peer invalid...) — seedha raise karo, 7 second ka bekaar backoff nahi
-            raise
-        except RPCError as e:
-            logger.error(f"RPCError: {e}")
-            await asyncio.sleep(2 ** attempt)
+        except (BadRequest, Forbidden, Unauthorized, ChannelInvalid, ChannelPrivate, ChatAdminRequired):
+            raise   # permanent error: retry se fayda nahi
         except Exception as e:
-            logger.exception(f"Unexpected error in RPC call: {e}")
-            await asyncio.sleep(2 ** attempt)
-    raise Exception("Max retries exceeded in handle_flood")
+            errors += 1
+            if errors >= NET_RETRIES:
+                raise
+            logger.warning(f"Send failed ({type(e).__name__}: {e}), retry {errors}/{NET_RETRIES}")
+            await asyncio.sleep(min(2 ** (errors - 1), 30))
 
 
 _URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
@@ -278,6 +283,15 @@ def _caption_links(msg) -> list:
     return out
 
 
+def _pick_links(msg, urls: list) -> list:
+    """DangalPlay (DP) post: HLS (.m3u8) URL nahi bhejte, sirf Watch Link (dangalplay.com)."""
+    cap = str(getattr(msg, "caption", None) or "").lower()
+    watch = [u for u in urls if re.match(r"https?://(?:[\w-]+\.)*dangalplay\.com(?:/|$)", u, re.I)]
+    if not watch and "dangalplay" not in cap:
+        return urls                                   # DP post nahi — pehle jaisa
+    return watch or [u for u in urls if ".m3u8" not in u.lower()]
+
+
 def _is_link_post(msg) -> bool:
     """🔗 Link Only: image (photo) post jiske caption mein link ho."""
     return bool(getattr(msg, "photo", None)) and bool(_caption_links(msg))
@@ -287,7 +301,7 @@ async def _send_links(client, item, chat_id, sender_client, cs) -> int:
     """🔗 Image post se sirf link(s) text message ki tarah bhejo (Telegram khud link preview bana deta hai)."""
     urls = []
     for m in item:
-        for u in _caption_links(m):
+        for u in _pick_links(m, _caption_links(m)):
             if u not in urls:
                 urls.append(u)
     if not urls:
@@ -969,6 +983,89 @@ async def worker_watchdog(client):
             logger.exception("Watchdog error")
 
 
+# ================= CATCH-UP SCANNER =================
+# Telegram ka update kabhi-kabhi aata hi nahi (reconnect / restart). Ye har SCAN_INTERVAL
+# second source check karta hai aur jo message handler tak pahucha hi nahi, use forward karta hai.
+SCAN_INTERVAL = int(os.environ.get("SCAN_INTERVAL", "60"))          # 0 = band
+SCAN_MAX_AGE  = int(os.environ.get("SCAN_MAX_AGE", str(6 * 3600)))  # isse purane message nahi bhejte
+SCAN_MIN_AGE  = 30       # naye message ko pehle live handler se aane ka time do
+SCAN_LIMIT    = 500      # ek round mein ek source se max itne
+_SCAN_KINDS   = ("text", "video", "document", "photo", "audio", "animation", "sticker",
+                 "voice", "video_note", "poll", "location", "contact")
+
+
+async def _scan_source(source_id: int, bot):
+    col = database.db["scan_cursor"]
+    reader = None
+    for mp in await database.get_all_targets_for_source(source_id):
+        ub = active_userbots.get(mp.get("user_id"))
+        if ub and ub.is_connected:
+            reader = ub
+            break
+    doc = await col.find_one({"_id": source_id})
+    cursor = (doc or {}).get("last_id")
+
+    if cursor is None:       # pehli baar: purani history nahi bhejni, yahin se nazar rakho
+        start = max(seen_message_ids.get(source_id) or [0])
+        if not start and reader:
+            async for m in reader.get_chat_history(source_id, limit=1):
+                start = m.id
+        if start:
+            await col.update_one({"_id": source_id}, {"$set": {"last_id": start}}, upsert=True)
+        return
+
+    if reader:
+        found = []
+        async for m in reader.get_chat_history(source_id, limit=SCAN_LIMIT):
+            if m.id <= cursor:
+                break
+            found.append(m)
+        found.reverse()
+    else:                    # bot history nahi padh sakta, par ID se message le sakta hai
+        if source_id > 0:
+            return
+        found = await bot.get_messages(source_id, list(range(cursor + 1, cursor + 201)))
+        reader = bot
+
+    now, last = time.time(), cursor
+    for m in found:
+        if not m or getattr(m, "empty", False):
+            continue
+        age = now - m.date.timestamp() if getattr(m, "date", None) else SCAN_MIN_AGE
+        if age < SCAN_MIN_AGE:
+            break            # cursor isse aage nahi badhega, agle round mein dekhenge
+        last = m.id
+        if age > SCAN_MAX_AGE or (source_id > 0 and getattr(m, "outgoing", False)):
+            continue
+        if not any(getattr(m, k, None) for k in _SCAN_KINDS):
+            continue
+        if _is_duplicate(source_id, m.id):
+            continue
+        logger.warning(f"[SCAN] missed msg {m.id} from {source_id} — forwarding now")
+        _handle_incoming_message(source_id, m, source_client=reader)
+
+    if last != cursor:
+        await col.update_one({"_id": source_id}, {"$set": {"last_id": last}}, upsert=True)
+
+
+async def scan_missed(bot):
+    while True:
+        await asyncio.sleep(SCAN_INTERVAL)
+        try:
+            sources = await database.channel_mappings.distinct("source_id")
+        except Exception as e:
+            logger.warning(f"[SCAN] source list failed: {e}")
+            continue
+        for source_id in sources:
+            try:
+                await _scan_source(source_id, bot)
+            except FloodWait as e:
+                await asyncio.sleep(e.value + 1)
+            except Exception as e:
+                logger.warning(f"[SCAN] {source_id} failed: {type(e).__name__}: {e}")
+            await asyncio.sleep(1)
+
+
 # ================= START / STOP =================
 async def start_processor(client):
     tasks = {}
@@ -988,8 +1085,13 @@ async def start_forwarder(client):
                 f"{'YES' if COVER_SUPPORTED else 'NO (needs pyrofork>=2.3.60)'}")
     await restore_all_userbots()
     client._queue_tasks = await start_processor(client)
+    if SCAN_INTERVAL > 0:
+        client._scan_task = asyncio.create_task(scan_missed(client))
+        logger.info(f"Missed-message scanner started (every {SCAN_INTERVAL}s)")
 
 async def stop_forwarder(client, timeout: float = 5.0):
+    if getattr(client, "_scan_task", None):
+        client._scan_task.cancel()
     tasks = getattr(client, "_queue_tasks", {}) or {}
     for t in tasks.values():
         t.cancel()
@@ -1010,7 +1112,9 @@ async def process_buffered_messages(source_chat_id, source_client=None):
     tabhi saare collected messages forward karo.
     Isse bulk messages mein koi bhi skip nahi hoga.
     """
-    restart = False
+    cancelled = False
+    messages = None
+    queued = False
     try:
         loop = asyncio.get_event_loop()
         started = loop.time()
@@ -1051,7 +1155,6 @@ async def process_buffered_messages(source_chat_id, source_client=None):
         if back:
             message_buffer[source_chat_id] = back + message_buffer.get(source_chat_id, [])
             buffer_timers[source_chat_id] = loop.time()
-            restart = True
 
         if not messages:
             return
@@ -1198,19 +1301,32 @@ async def process_buffered_messages(source_chat_id, source_client=None):
                 }
 
                 await message_queue.put((messages_to_send.copy(), group_targets, "buffered", 0, sender, source_info))
+                queued = True
+                _buffer_errors.pop(source_chat_id, None)
                 logger.info(f"Queued {len(messages_to_send)} msgs from {source_chat_id} -> {len(group_targets)} targets ({label})")
 
     except asyncio.CancelledError:
         # Messages buffer mein safe hain — lost nahi honge
+        cancelled = True
         logger.debug(f"Buffer task cancelled for {source_chat_id}")
         raise
     except Exception:
         logger.exception("Unexpected error in buffer processor")
-        message_buffer.pop(source_chat_id, None)
-        buffer_timers.pop(source_chat_id, None)
+        # DB/network glitch: abhi tak kuch queue nahi hua to messages wapas buffer mein (max 5 baar)
+        if messages and not queued:
+            _buffer_errors[source_chat_id] += 1
+            if _buffer_errors[source_chat_id] <= 5:
+                await asyncio.sleep(2 * _buffer_errors[source_chat_id])
+                message_buffer[source_chat_id] = messages + message_buffer.get(source_chat_id, [])
+            else:
+                _buffer_errors.pop(source_chat_id, None)
+                logger.error(f"Dropping msg ids {[m.id for m in messages]} from {source_chat_id} after 5 retries")
     finally:
         buffer_tasks.pop(source_chat_id, None)
-        if restart and message_buffer.get(source_chat_id):
+        # FIX: processing ke DAURAAN aaye messages buffer mein reh jaate the aur agle message
+        # tak atke rehte the. Buffer mein kuch bacha hai to turant naya task.
+        if not cancelled and message_buffer.get(source_chat_id):
+            buffer_timers.setdefault(source_chat_id, asyncio.get_event_loop().time())
             buffer_tasks[source_chat_id] = asyncio.create_task(
                 process_buffered_messages(source_chat_id, source_client=source_client)
             )

@@ -643,20 +643,43 @@ def _inject(text, entities):
 # and verified byte-for-byte against kurigram's generated classes. They are only ever written,
 # never read: Telegram still answers in the old format because the session declares layer 220.
 class _BtnStyle(TLObject):
-    __slots__ = ["icon"]
+    __slots__ = ["icon", "color"]
     ID = 0x4FDD3430
     QUALNAME = "types.KeyboardButtonStyle"
+    _COLOR_BIT = {"primary": 1 << 0, "danger": 1 << 1, "success": 1 << 2}   # blue / red / green
 
-    def __init__(self, *, icon=None):
+    def __init__(self, *, icon=None, color=None):
         self.icon = icon
+        self.color = color
 
     def write(self, *args) -> bytes:
         b = BytesIO()
         b.write(Int(self.ID, False))
-        b.write(Int((1 << 3) if self.icon is not None else 0))      # flags: icon
+        flags = self._COLOR_BIT.get(self.color, 0) | ((1 << 3) if self.icon is not None else 0)
+        b.write(Int(flags))
         if self.icon is not None:
             b.write(Long(self.icon))
         return b.getvalue()
+
+
+# ---- button colours
+BUTTON_COLORS = os.environ.get("BUTTON_COLORS", "1").strip().lower() not in ("0", "false", "no")
+_RED_WORDS = {"stop", "cancel", "clear", "rem", "remove", "delete", "logout", "forget", "ban", "reset",
+              "close", "remtarget", "remsource"}
+_GREEN_WORDS = {"add", "start", "resume", "login", "verify", "set", "new", "unban"}
+_RED_MARKS = ("\U0001F534", "\U0001F5D1", "\u274C", "\u2716", "\u23F9", "\U0001F6AB", "\U0001F6AA")
+_GREEN_MARKS = ("\U0001F7E2", "\u2705", "\u25B6", "\u2795")
+
+
+def _color(label: str, data: bytes = b"") -> str:
+    words = set(re.split(r"[:_]", data.decode("utf-8", "ignore").lower()))
+    if words & _RED_WORDS:
+        return "danger"
+    if any(m in label for m in _RED_MARKS):
+        return "danger"
+    if any(m in label for m in _GREEN_MARKS) or words & _GREEN_WORDS:
+        return "success"
+    return "primary"
 
 
 class _BtnTypeUrl(TLObject):
@@ -760,12 +783,12 @@ def _split_icon(label: str):
     return label, None
 
 
-def _style_markup(markup):
+def _style_markup(markup, icons=True, colors=False):
     """Old-format inline keyboard -> new format with premium icons, or None if there is nothing to
     change / the keyboard holds a button kind we do not convert (then it is sent untouched)."""
     if type(markup) is not raw.types.ReplyInlineMarkup:
         return None
-    rows, any_icon = [], False
+    rows, changed = [], False
     for row in markup.rows:
         buttons = []
         for btn in row.buttons:
@@ -776,11 +799,13 @@ def _style_markup(markup):
                 typ = _BtnTypeCallback(data=btn.data, requires_password=getattr(btn, "requires_password", None))
             else:
                 return None
-            text, icon = _split_icon(btn.text)
-            any_icon = any_icon or icon is not None
-            buttons.append(_Btn(text=text, type=typ, style=_BtnStyle(icon=icon) if icon is not None else None))
+            color = _color(btn.text, getattr(btn, "data", b"")) if colors else None
+            text, icon = _split_icon(btn.text) if icons else (btn.text, None)
+            styled = icon is not None or color is not None
+            changed = changed or styled
+            buttons.append(_Btn(text=text, type=typ, style=_BtnStyle(icon=icon, color=color) if styled else None))
         rows.append(_BtnRow(buttons=buttons))
-    if not any_icon:
+    if not changed:
         return None
     return _BtnMarkup(rows=rows, force_reply=getattr(markup, "force_reply", None))
 
@@ -902,9 +927,11 @@ async def _invoke(self, query, *args, **kwargs):
                        if type(e) is raw.types.MessageEntityCustomEmoji and id(e) not in old_ids]
                 undo.append(("txt", tgt, "entities", old, ids))
                 tgt.entities = new
-    if (_state["btn_on"] and _state["rx"] is not None and getattr(query, "reply_markup", None) is not None
-            and not _channel_post(query.peer, query)):
-        new = _style_markup(query.reply_markup)
+    if getattr(query, "reply_markup", None) is not None:
+        icons = bool(_state["btn_on"] and _state["rx"] is not None and not _channel_post(query.peer, query))
+        # colour sirf private chat ke bot menu par; forward hone wale channel posts ke button nahi badalte
+        colors = BUTTON_COLORS and isinstance(query.peer, (raw.types.InputPeerUser, raw.types.InputPeerSelf))
+        new = _style_markup(query.reply_markup, icons, colors) if (icons or colors) else None
         if new is not None:
             undo.append(("btn", query, "reply_markup", query.reply_markup, []))
             query.reply_markup = new
