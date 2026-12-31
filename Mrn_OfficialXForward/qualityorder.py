@@ -40,6 +40,8 @@ HTML = enums.ParseMode.HTML
 WAITS = (2, 5, 10, 20)          # minutes
 SETTLE_UNKNOWN = 120            # platform na pehchana ho: itni der nayi quality na aaye to bhej do (seconds)
 
+SETTLE_DONE = 30                # AMZN / NF: seekhi hui qualities aa gayi to itni der aur (extra files ke liye)
+
 _S240 = frozenset({216, 240, 288})
 _S540 = frozenset({540, 576})
 PLATFORMS = {
@@ -245,7 +247,9 @@ async def _run(g: Group):
             else:
                 deadline = g.first + g.wait_s
                 if not PLATFORMS.get(g.platform):
-                    deadline = min(deadline, g.last + SETTLE_UNKNOWN)
+                    # AUTO: pehle wali saari qualities aa chuki hon to sirf thoda rukna hai
+                    done = g.platform in AUTO and is_complete(g.platform, heights, g.learned)
+                    deadline = min(deadline, g.last + (SETTLE_DONE if done else SETTLE_UNKNOWN))
                 if now >= deadline:
                     break
             try:
@@ -299,10 +303,14 @@ async def _discard(g: Group, lane: Lane):
 
 
 async def _pump(lane: Lane):
-    """Line ke aage wale groups ready hon to ek-ek karke bhejo (episodes mix nahi hote)."""
+    """Jo episode poora ho gaya use turant bhejo — pehle wale adhoore episode ka intezaar nahi.
+    Ek baar mein ek hi episode jaata hai, isliye episodes aapas mein mix nahi hote."""
     async with lane.lock:
-        while lane.groups and lane.groups[0].ready:
-            g = lane.groups.pop(0)
+        while True:
+            g = next((x for x in lane.groups if x.ready), None)
+            if g is None:
+                break
+            lane.groups.remove(g)
             _groups.pop((g.uid, g.tid, g.key), None)
             await _send(g)
 
@@ -449,8 +457,8 @@ async def _render_qo(user_id: int):
     plat_lines.append("AMZN · NF · auto (learns each show's qualities)")
     blocks = [
         quote(kv("Quality Order", ui.state(on, "On", "Off")) + "\n" + kv("Wait up to", f"{wait} min")),
-        "Files of one episode go together in a line, <b>240p → 1080p</b>. The next episode starts after the "
-        "previous one is done. When every quality of the platform has arrived, sending starts at once; "
+        "Files of one episode go together in a line, <b>240p → 1080p</b>. A complete episode does not wait for an "
+        "incomplete one. When every quality of the platform has arrived, sending starts at once; "
         "if some never come, it starts after the wait time. A quality that comes twice is sent once (AMZN / NF: every different file is sent).",
         quote(esc("\n".join(plat_lines))),
         "DP: sent only when 360, 480, 720 and 1080 have all arrived. If 1080p is missing (only up to 720p), "
